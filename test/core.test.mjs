@@ -1,0 +1,140 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Store, defaults, validateSettings, validateState } from '../src/core/store.mjs';
+import { applyVocabulary, lightCleanup, styleText, categoryFor, isSensitive, fitContext, collision, insights, saveNoteVersion, spellingCorrection } from '../src/core/text.mjs';
+import { localEndpoint, parseModelText, rewrite } from '../src/core/llm.mjs';
+import { validateAudio, resample, wav } from '../src/core/audio.mjs';
+import { processText } from '../src/core/pipeline.mjs';
+import { startRelay, pairDevice } from '../src/relay.mjs';
+
+function temp(t){const directory=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-test-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));return directory;}
+test('atomic records survive restart; corrupt current recovers backup without overwriting source',t=>{
+  const root=temp(t),store=new Store(root);store.add('dictionary',{word:'NutType',alias:'nut type'});store.add('snippets',{trigger:'my signature',expansion:'Sam\nNutType'});
+  assert.equal(new Store(root).state.snippets.length,1);
+  fs.writeFileSync(store.filename,'{broken');const recovered=new Store(root);assert.match(recovered.recovery,/backup/);assert.equal(recovered.state.dictionary[0].word,'NutType');
+  recovered.add('dictionary',{word:'Parakeet',alias:''});assert.equal(JSON.parse(fs.readFileSync(store.filename+'.backup')).dictionary.length,1);
+});
+test('unrecoverable storage never resets silently',t=>{const root=temp(t);fs.writeFileSync(path.join(root,'nuttype.json'),'broken');assert.throws(()=>new Store(root),/preserved/);});
+test('settings reject prototype keys, wrong types, invalid retention and language',()=>{
+  assert.throws(()=>validateSettings(JSON.parse('{"__proto__":{}}')),/Unknown/);
+  for(const value of [{historyDays:-1},{autoPaste:'yes'},{language:'../../en'},{styles:{other:'bad'}},{relayPort:80}])assert.throws(()=>validateSettings(value));
+  assert.throws(()=>validateState({version:2}));assert.equal(validateSettings({cleanup:'none'}).cleanup,'none');
+});
+test('malformed imported content cannot poison renderer state or replace readable data',t=>{
+  const store=new Store(temp(t));store.add('dictionary',{word:'NutType',alias:''});
+  for(const mutate of [s=>s.history.push({id:'bad',text:{},raw:'x',duration:1}),s=>s.notes.push({id:'bad',title:'x',content:[]}),s=>s.meetings.push({id:'bad',title:'Meeting',segments:[{text:'x',speaker:'Speaker 1',start:-1,duration:1}],speakers:{}})]){
+    const next=store.snapshot();mutate(next);assert.throws(()=>store.save(next));assert.equal(new Store(store.directory).state.dictionary[0].word,'NutType');
+  }
+});
+test('retention removes old history and export never contains device token hashes',t=>{
+  const store=new Store(temp(t));store.add('history',{raw:'old',text:'old',duration:1});store.update(s=>{s.history[0].createdAt='2000-01-01T00:00:00Z';});
+  assert.equal(store.prune().length,1);pairDevice(store,'Phone');assert.equal(store.export(true).devices.length,0);
+});
+test('vocabulary respects Unicode boundaries and does not recursively expand snippets',()=>{
+  assert.equal(applyVocabulary('A nut type demo and signature, not signatures.',[{word:'NutType',alias:'nut type'}],[{trigger:'signature',expansion:'nut type'}]),'A NutType demo and nut type, not signatures.');
+  assert.equal(applyVocabulary('中文 hello 中文hello',[{word:'你好',alias:'hello'}]),'中文 你好 中文hello');
+  assert.equal(applyVocabulary('a.b and axb',[],[{trigger:'a.b',expansion:'$& literal'}]),'$& literal and axb');
+});
+test('cleanup preserves meaning-bearing words; style and context stay separate',()=>{
+  assert.equal(lightCleanup('um hello comma new line uh bring the demo question mark'),'hello,\nbring the demo?');
+  assert.equal(lightCleanup('do not remove only except never'),'do not remove only except never');
+  assert.equal(styleText('nuttype is ready.','very casual','en',[{word:'NutType'}]),'NutType is ready');
+  assert.equal(styleText('bonjour','formal','fr'),'bonjour');assert.equal(fitContext('And then','Hello',''), ' and then');
+  assert.equal(categoryFor({title:'Gmail - inbox'}),'email');assert.equal(isSensitive({password:true}),true);
+  assert.equal(isSensitive({title:'Any app'},{excludedApps:['any']}),true);
+});
+test('dictionary/snippet collisions normalize whitespace/case and exclude own id',()=>{
+  const state=defaults();state.dictionary=[{id:'one',word:'NutType'}];assert.match(collision(state,' nuttype '),/already/);assert.equal(collision(state,'NutType','one'),'');
+});
+test('automatic spelling learning accepts small name edits and rejects meaning changes',()=>{
+  assert.equal(spellingCorrection('Try nut type today.','Try NutType today.'),'NutType');
+  assert.equal(spellingCorrection('Ask sam tomorrow.','Ask Sam tomorrow.'),'Sam');
+  assert.equal(spellingCorrection('Meet Thursday.','Meet Friday.'),'');
+  assert.equal(spellingCorrection('Then go home.','Than go home.'),'');
+  assert.equal(spellingCorrection('One short thought.','An entirely different sentence here.'),'');
+});
+test('notes retain bounded versions, unchanged writes do not create versions, insights use history',()=>{
+  let note={id:'n',content:'one',title:'First',updatedAt:'2026-01-01T00:00:00Z'};
+  note=saveNoteVersion(note,'two','First');assert.equal(note.versions[0].content,'one');assert.deepEqual(saveNoteVersion(note,'two','First'),note);
+  const result=insights([{text:'one two three',duration:3,createdAt:'2026-11-16T10:00:00Z'}],Date.parse('2026-11-16T12:00:00Z'));assert.equal(result.words,3);assert.equal(result.speed,60);assert.equal(result.streak,1);
+});
+test('large image notes keep saving by pruning oldest versions within entry budget',t=>{
+  const store=new Store(temp(t)),image='<img src="data:image/png;base64,'+'a'.repeat(933000)+'">';let note={id:'image-note'};
+  for(let i=0;i<12;i++){
+    note=saveNoteVersion(note,image+`<p>Edit ${i}</p>`,'Image note');
+    store.update(state=>{state.notes=[note];});
+    assert.ok(Buffer.byteLength(JSON.stringify(note),'utf8')<=4_000_000);
+    assert.ok(note.content.endsWith(`<p>Edit ${i}</p>`));
+  }
+  assert.ok(note.versions.length>0&&note.versions.length<11);
+  assert.ok(new Store(path.dirname(store.filename)).state.notes[0].content.endsWith('<p>Edit 11</p>'));
+});
+test('local LLM endpoint rejects public network, credential URLs and redirects',async()=>{
+  for(const url of ['https://api.example.com/v1','file:///etc/passwd','http://user:password@localhost/v1','http://localhost/v1?token=bad','http://100.128.0.1/v1'])assert.throws(()=>localEndpoint(url));
+  for(const url of ['http://localhost:1234/v1','http://10.0.2.2:8754','https://machine.example.ts.net/v1'])assert.ok(localEndpoint(url));
+  assert.equal(parseModelText('<think>internal</think> {"transcription":"Hello."}'),'Hello.');assert.throws(()=>parseModelText('{broken'),/invalid JSON/);
+  await assert.rejects(rewrite('hello','Polish',{llmUrl:'http://localhost:1234/v1',llmModel:'x'},{fetcher:async()=>({ok:true,json:async()=>({choices:[{finish_reason:'length',message:{content:'partial'}}]})})}),/truncated/);
+});
+test('audio validates sample rate, corruption, silence and WAV metadata',()=>{
+  assert.throws(()=>validateAudio(new Float32Array([NaN])),/Invalid/);assert.throws(()=>validateAudio(new Float32Array([2])),/Invalid/);
+  assert.equal(validateAudio(new Float32Array(1600)).silent,true);
+  const source=new Float32Array(48000).fill(.2),converted=resample(source,48000);assert.equal(converted.length,16000);assert.ok(Math.abs(converted[0]-.2)<.001);
+  const file=wav(converted);assert.equal(file.readUInt32LE(24),16000);assert.equal(file.length,32044);
+});
+test('processing preserves exact snippet expansion and surfaces missing semantic model',async()=>{
+  const state=defaults();state.settings.cleanup='medium';state.snippets=[{id:'x',trigger:'my link',expansion:'https://example.com/Exact'}];
+  const result=await processText('my link.',state);assert.equal(result.text,'https://example.com/Exact');assert.equal(result.raw,'my link.');
+  state.settings.styles.other='very casual';const embedded=await processText('hey my link',state);assert.equal(embedded.text,'hey https://example.com/Exact');assert.match(embedded.warning,/not configured/);
+});
+test('relay rejects unauthorized and malformed audio; paired device gets real pipeline',async t=>{
+  const store=new Store(temp(t));store.state.settings.cleanup='none';const token=pairDevice(store,'test phone');
+  const speech={request:async()=>({text:'Hello from mobile',language:'en'})};const server=await startRelay({store,speech,port:0});t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const base=`http://127.0.0.1:${server.address().port}`;
+  assert.equal((await fetch(base+'/v1/dictate',{method:'POST'})).status,401);
+  const headers={Authorization:`Bearer ${token}`,'Content-Type':'application/octet-stream'};
+  assert.equal((await fetch(base+'/v1/dictate',{method:'POST',headers,body:new Uint8Array([1,2,3])})).status,400);
+  const response=await fetch(base+'/v1/dictate',{method:'POST',headers,body:new Float32Array(1600).fill(.1)});assert.equal(response.status,200);assert.equal((await response.json()).text,'Hello from mobile');assert.equal(store.state.history.length,1);
+});
+test('mobile preferences share validated vocabulary and styles without exposing device credentials',async t=>{
+  const store=new Store(temp(t)),token=pairDevice(store,'test phone');
+  const server=await startRelay({store,speech:{},port:0});t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const url=`http://127.0.0.1:${server.address().port}/v1/preferences`,headers={Authorization:`Bearer ${token}`,'Content-Type':'application/json'};
+  const send=body=>fetch(url,{method:'POST',headers,body:JSON.stringify(body)});
+  assert.equal((await fetch(url)).status,401);
+  assert.equal((await send({collection:'dictionary',entry:{word:'NutType',alias:'nut type'}})).status,200);
+  const id=store.state.dictionary[0].id;
+  assert.equal((await send({collection:'dictionary',entry:{id,word:'NutType',alias:'nut typing'}})).status,200);
+  assert.equal(store.state.dictionary[0].alias,'nut typing');
+  assert.equal((await send({collection:'snippets',entry:{trigger:'NutType',expansion:'collision'}})).status,400);
+  assert.equal(store.state.snippets.length,0);
+  assert.equal((await send({collection:'snippets',entry:{trigger:'my link',expansion:'https://example.com/Exact'}})).status,200);
+  assert.equal((await send({settings:{language:'fr',styles:{...store.state.settings.styles,other:'excited'}}})).status,200);
+  const preferences=await (await fetch(url,{headers})).json();
+  assert.equal(preferences.settings.language,'fr');assert.equal(preferences.settings.styles.other,'excited');assert.equal(preferences.dictionary[0].alias,'nut typing');
+  assert.equal(preferences.snippets[0].expansion,'https://example.com/Exact');assert.equal(preferences.devices,undefined);assert.doesNotMatch(JSON.stringify(preferences),/tokenHash/);
+  assert.equal((await send({settings:{relayHost:'0.0.0.0'}})).status,400);
+  assert.equal((await send({collection:'dictionary',op:'delete',id})).status,200);
+  assert.equal(new Store(store.directory).state.dictionary.length,0);
+  assert.equal(JSON.parse(fs.readFileSync(store.filename+'.backup')).dictionary.length,0);
+});
+test('microphone order persists top-level; settings stay readable by older strict builds; backups and export',async t=>{
+  const { priorityOf, legacyMicrophone } = await import('../src/core/microphones.mjs');
+  const root=temp(t),old=defaults();old.settings.microphone='usb-id';fs.writeFileSync(path.join(root,'nuttype.json'),JSON.stringify(old));
+  const store=new Store(root);assert.deepEqual(priorityOf(store.state),[{kind:'device',id:'usb-id',label:''},{kind:'default'}]);
+  const order=[{kind:'default'},{kind:'device',id:'usb-id',label:'USB'}];
+  store.update(s=>{s.microphonePriority=order;s.settings.microphone=legacyMicrophone(order);});
+  const saved=JSON.parse(fs.readFileSync(store.filename,'utf8'));assert.equal(saved.version,1);assert.deepEqual(saved.microphonePriority,order);
+  // Older builds validate settings strictly against the same keys: no new key may appear there.
+  assert.deepEqual(Object.keys(saved.settings).sort(),Object.keys(defaults().settings).sort());validateSettings(saved.settings,defaults().settings);
+  assert.equal(saved.settings.microphone,'');assert.deepEqual(new Store(root).state.microphonePriority,order);
+  store.update(s=>{s.microphonePriority=[{kind:'device',id:'usb-id',label:'USB'},{kind:'default'}];s.settings.microphone='usb-id';});
+  const exported=store.export(true);assert.equal(exported.microphonePriority,undefined);assert.equal(exported.settings.microphone,'');assert.doesNotMatch(JSON.stringify(exported),/usb-id/);
+  store.update(s=>{s.microphonePriority=order;s.settings.microphone=legacyMicrophone(order);});
+  for(const bad of [[{kind:'device',id:'a',label:''}],[{kind:'default'},{kind:'default'}],[{kind:'default'},{kind:'device',id:'a',label:'',x:1}]])assert.throws(()=>validateState({...saved,microphonePriority:bad}));
+  // Older backup (no order) still recovers.
+  fs.writeFileSync(store.filename+'.backup',JSON.stringify(old));fs.writeFileSync(store.filename,'{broken');
+  const recovered=new Store(root);assert.match(recovered.recovery,/backup/);assert.equal(recovered.state.microphonePriority,undefined);assert.equal(recovered.state.settings.microphone,'usb-id');
+});

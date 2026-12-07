@@ -1,0 +1,18 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+if(process.platform!=='linux')throw new Error('Linux launcher setup runs on Linux only.');
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
+const executable=process.env.NUTTYPE_EXECUTABLE??createRequire(import.meta.url)('electron');
+if(!fs.existsSync(executable))throw new Error('Install dependencies or set NUTTYPE_EXECUTABLE to installed NutType binary.');
+const quote=value=>{if(/[\r\n]/.test(value))throw new Error('Invalid launcher path.');return '"'+value.replace(/[\\"`$]/g,'\\$&')+'"';};
+const args=process.env.NUTTYPE_EXECUTABLE?'':` ${quote(root)}`;
+const directory=path.join(os.homedir(),'.local/share/applications');
+fs.mkdirSync(directory,{recursive:true});
+const target=path.join(directory,'com.squarrel.nuttype.desktop');
+if(fs.existsSync(target)&&!fs.readFileSync(target,'utf8').includes('X-NutType-Managed=true'))throw new Error('Existing launcher is not managed by NutType. File preserved.');
+const content=`[Desktop Entry]\nType=Application\nVersion=1.0\nName=NutType\nComment=Local-model voice dictation\nExec=${quote(executable)}${args}\nTerminal=false\nCategories=Utility;Accessibility;\nStartupWMClass=nuttype\nX-NutType-Managed=true\n`;
+fs.writeFileSync(target,content,{mode:0o644});
+console.log(`NutType launcher installed: ${target}. Undo: remove this managed file.`);

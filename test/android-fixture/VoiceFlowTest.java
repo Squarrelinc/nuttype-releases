@@ -1,0 +1,69 @@
+package com.squarrel.nuttype.fixture;
+import android.app.*;
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.content.*;
+import android.graphics.Rect;
+import android.media.*;
+import android.os.*;
+import android.view.*;
+import android.view.accessibility.*;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class VoiceFlowTest extends Instrumentation {
+  private Bundle arguments;private UiAutomation automation;private String appPackage;
+  @Override public void onCreate(Bundle value){arguments=value;super.onCreate(value);start();}
+  void message(String value){Bundle result=new Bundle();result.putString("stream",value+"\n");sendStatus(0,result);}
+  AccessibilityNodeInfo find(AccessibilityNodeInfo node,String description){
+    if(node==null)return null;
+    if(node.isVisibleToUser()&&node.getContentDescription()!=null&&node.getContentDescription().toString().startsWith(description))return AccessibilityNodeInfo.obtain(node);
+    for(int i=0;i<node.getChildCount();i++){AccessibilityNodeInfo child=node.getChild(i),result=find(child,description);if(child!=null)child.recycle();if(result!=null)return result;}return null;
+  }
+  AccessibilityNodeInfo bubble(String description){
+    for(AccessibilityWindowInfo window:automation.getWindows()){AccessibilityNodeInfo root=window.getRoot();try{if(root!=null&&appPackage.contentEquals(root.getPackageName())){AccessibilityNodeInfo result=find(root,description);if(result!=null)return result;}}finally{if(root!=null)root.recycle();window.recycle();}}return null;
+  }
+  AccessibilityNodeInfo waitBubble(String description,long timeout) throws Exception {
+    long until=SystemClock.uptimeMillis()+timeout;while(SystemClock.uptimeMillis()<until){AccessibilityNodeInfo node=bubble(description);if(node!=null)return node;Thread.sleep(100);}throw new Exception("Expected bubble state missing: "+description);
+  }
+  void touch(int action,long down,float x,float y){MotionEvent event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,y,0);event.setSource(InputDevice.SOURCE_TOUCHSCREEN);try{if(!automation.injectInputEvent(event,true))throw new IllegalStateException("Native test touch injection failed.");}finally{event.recycle();}}
+  void click(AccessibilityNodeInfo node) throws Exception {Rect bounds=new Rect();node.getBoundsInScreen(bounds);long down=SystemClock.uptimeMillis();touch(MotionEvent.ACTION_DOWN,down,bounds.centerX(),bounds.centerY());Thread.sleep(80);touch(MotionEvent.ACTION_UP,down,bounds.centerX(),bounds.centerY());node.recycle();}
+  String value(Activity activity,int id){AtomicReference<String> result=new AtomicReference<>();runOnMainSync(()->result.set(((EditText)activity.findViewById(id)).getText().toString()));return result.get();}
+  void focus(Activity activity,int id){runOnMainSync(()->{EditText field=activity.findViewById(id);field.requestFocus();((InputMethodManager)activity.getSystemService(Context.INPUT_METHOD_SERVICE)).showSoftInput(field,InputMethodManager.SHOW_IMPLICIT);});}
+  void playFixture() throws Exception {
+    AudioManager audio=(AudioManager)getTargetContext().getSystemService(Context.AUDIO_SERVICE);int volume=audio.getStreamVolume(AudioManager.STREAM_MUSIC);MediaPlayer player=new MediaPlayer();
+    try(android.content.res.AssetFileDescriptor file=getTargetContext().getAssets().openFd("speech.wav")){
+      player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());player.setDataSource(file.getFileDescriptor(),file.getStartOffset(),file.getLength());player.prepare();audio.setStreamVolume(AudioManager.STREAM_MUSIC,Math.max(1,audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)/2),0);player.start();long until=SystemClock.uptimeMillis()+15000;while(player.isPlaying()&&SystemClock.uptimeMillis()<until)Thread.sleep(100);Thread.sleep(500);
+    }finally{player.release();audio.setStreamVolume(AudioManager.STREAM_MUSIC,volume,0);}
+  }
+  @Override public void onStart(){
+    Bundle result=new Bundle();String mode=arguments.getString("mode","tap");appPackage=arguments.getString("appPackage","com.squarrel.nuttype");long down=0;Rect heldBounds=new Rect();
+    try{
+      automation=getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
+      AccessibilityServiceInfo info=automation.getServiceInfo();info.flags|=AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS|AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;automation.setServiceInfo(info);
+      Activity activity=startActivitySync(new Intent(getTargetContext(),Fixture.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+      if(mode.equals("tap"))runOnMainSync(()->{EditText field=activity.findViewById(1001);field.setText("Existing draft.");field.setSelection(field.length());});
+      focus(activity,1001);AccessibilityNodeInfo start=waitBubble("NutType voice bubble",15000);
+      if(mode.equals("hold")){start.getBoundsInScreen(heldBounds);start.recycle();down=SystemClock.uptimeMillis();touch(MotionEvent.ACTION_DOWN,down,heldBounds.centerX(),heldBounds.centerY());}else click(start);
+      try{waitBubble("Stop NutType dictation",10000).recycle();}catch(Exception error){
+        for(AccessibilityWindowInfo window:automation.getWindows()){AccessibilityNodeInfo root=window.getRoot();try{if(root!=null&&(appPackage.contentEquals(root.getPackageName())||getTargetContext().getPackageName().contentEquals(root.getPackageName())))message("NUTTYPE_WINDOW package="+root.getPackageName()+" type="+window.getType()+" active="+window.isActive()+" focused="+window.isFocused());}finally{if(root!=null)root.recycle();window.recycle();}}throw error;
+      }message("NUTTYPE_AUDIO_READY mode="+mode);
+      // Speaker fixture or emulator SDK supplies synthetic speech while this test records.
+      if(arguments.getString("input","emulator").equals("speaker"))playFixture();else Thread.sleep(35000);
+      if(mode.equals("hold")){touch(MotionEvent.ACTION_UP,down,heldBounds.centerX(),heldBounds.centerY());down=0;}else click(waitBubble("Stop NutType dictation",5000));
+      long until=SystemClock.uptimeMillis()+90000;String text="";
+      while(SystemClock.uptimeMillis()<until){text=value(activity,1001);if(text.toLowerCase(Locale.ROOT).contains("friday"))break;Thread.sleep(200);}
+      if(!text.toLowerCase(Locale.ROOT).contains("local voice model")||!text.toLowerCase(Locale.ROOT).contains("friday"))throw new Exception("Synthetic microphone transcript did not reach original field.");
+      if(text.contains("Synthetic writing field"))throw new Exception("Placeholder became dictated text.");
+      if(mode.equals("tap")&&!text.startsWith("Existing draft. "))throw new Exception("Insertion changed existing draft or omitted spacing.");
+      focus(activity,1003);Thread.sleep(800);AccessibilityNodeInfo password=bubble("NutType voice bubble");if(password!=null){password.recycle();throw new Exception("Bubble visible in password field.");}
+      focus(activity,1004);Thread.sleep(800);AccessibilityNodeInfo numeric=bubble("NutType voice bubble");if(numeric!=null){numeric.recycle();throw new Exception("Bubble visible in numeric field.");}
+      result.putString("stream","NUTTYPE_VOICE_PASS mode="+mode+" capture, local ASR, safe insertion and exclusions\n");finish(Activity.RESULT_OK,result);
+    }catch(Throwable error){
+      if(down!=0)try{touch(MotionEvent.ACTION_CANCEL,down,heldBounds.centerX(),heldBounds.centerY());}catch(Throwable ignored){}
+      try{AccessibilityNodeInfo stop=bubble("Stop NutType dictation");if(stop!=null)click(stop);}catch(Throwable ignored){}
+      result.putString("stream","NUTTYPE_VOICE_FAIL mode="+mode+": "+error.toString()+"\n");finish(Activity.RESULT_CANCELED,result);
+    }
+  }
+}

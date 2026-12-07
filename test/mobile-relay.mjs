@@ -1,0 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Store } from '../src/core/store.mjs';
+import { Speech, discoverModels } from '../src/core/speech.mjs';
+import { startRelay, pairDevice } from '../src/relay.mjs';
+const directory=path.resolve(process.env.NUTTYPE_MOBILE_TEST_DIR??'.test-data/mobile-relay');const store=new Store(directory),speech=new Speech();
+store.update(s=>{s.settings.modelPath=discoverModels().find(x=>/parakeet/i.test(x.name))?.path;s.settings.cleanup='light';});
+const port=Number(process.env.NUTTYPE_MOBILE_TEST_PORT??18754),token=pairDevice(store,'Isolated Android QA');fs.writeFileSync(process.env.NUTTYPE_MOBILE_TEST_TOKEN??'.test-data/mobile-token.txt',token,{mode:0o600});
+const server=await startRelay({store,speech,port});
+console.log(`Isolated mobile relay ready on loopback port ${port}; process ${process.pid}. Disposable token saved in ignored test data.`);
+function close(){server.close();speech.close().finally(()=>process.exit());}process.on('SIGINT',close);process.on('SIGTERM',close);

@@ -1,0 +1,257 @@
+import { _electron as electron } from 'playwright';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { defaults } from '../src/core/store.mjs';
+import { electronHub, electronArgs } from './electron-hub.mjs';
+const directory=path.resolve('.test-data',`desktop-${Date.now()}`);fs.mkdirSync(directory,{recursive:true});
+const data=defaults();fs.writeFileSync(path.join(directory,'nuttype.json'),JSON.stringify(data));
+const errors=[];
+// Held downloads: model downloads stay open until cancelled, so the journey needs no network.
+const environment={...process.env,NUTTYPE_TEST:'1',NUTTYPE_TEST_HOLD_DOWNLOADS:'1',NUTTYPE_DATA_DIR:directory};delete environment.ELECTRON_RUN_AS_NODE;
+const launch=()=>electron.launch({args:[...electronArgs,'.', '--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream'],env:environment,timeout:120000});
+// Speech server stub: stalls every request until `transcript` is set, then answers transcription only. Language model calls always stall.
+let transcript,stubRequests=0;
+const stub=http.createServer((request,response)=>{stubRequests++;if(request.url==='/v1/transcribe'&&transcript){request.resume();request.on('end',()=>{response.setHeader('Content-Type','application/json');response.end(JSON.stringify({text:transcript}));});}});
+await new Promise(done=>stub.listen(0,'127.0.0.1',done));const stubUrl=`http://127.0.0.1:${stub.address().port}`;
+let instance=await launch();
+try{
+  const page=await electronHub(instance);page.on('pageerror',error=>errors.push(error.message));await page.waitForSelector('#nav button');
+  await page.getByRole('button',{name:'Dictionary',exact:true}).click();await page.getByRole('button',{name:'+ Add word',exact:true}).click();
+  await page.getByLabel('Preferred spelling').fill('NutType');await page.getByLabel('Recognized phrase / pronunciation').fill('nut type');await page.getByRole('button',{name:'Save',exact:true}).click();await page.getByRole('heading',{name:'NutType',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Snippets',exact:true}).click();await page.getByRole('button',{name:'+ Add snippet'}).click();await page.getByLabel('Spoken trigger').fill('my demo');await page.getByLabel('Exact expansion').fill('Local model demo.');await page.getByRole('button',{name:'Save',exact:true}).click();await page.getByRole('heading',{name:'my demo',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Scratchpad',exact:true}).click();await page.getByRole('textbox',{name:'Note title',exact:true}).fill('A real note');await page.getByRole('textbox',{name:'Note content'}).fill('A thought worth keeping.');await page.waitForFunction(()=>document.querySelector('#save-status')?.textContent==='Saved on this device.');
+  await page.getByRole('textbox',{name:'Note content'}).fill('A later revision.');await page.waitForFunction(()=>document.querySelector('#save-status')?.textContent==='Saved on this device.');
+  await page.getByRole('button',{name:'Versions',exact:true}).click();await page.getByRole('button',{name:'Restore',exact:true}).first().click();
+  await page.waitForFunction(()=>document.querySelector('#note-editor')?.textContent==='A thought worth keeping.');
+  const image=path.join(directory,'pixel.png');fs.writeFileSync(image,Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl6cAAAAASUVORK5CYII=','base64'));
+  const chooser=page.waitForEvent('filechooser');await page.getByRole('button',{name:'Image',exact:true}).click();await (await chooser).setFiles(image);
+  await page.waitForFunction(()=>document.querySelector('#note-editor img')?.getAttribute('src')?.startsWith('data:image/png;base64,'));
+  await page.waitForFunction(()=>document.querySelector('#save-status')?.textContent==='Saved on this device.');
+  assert.match((await page.evaluate(()=>window.nuttype.call('state'))).notes[0].content,/<img src="data:image\/png;base64,/);
+  await page.getByRole('button',{name:'History',exact:true}).click();await page.getByRole('heading',{name:'Your voice leaves a trail.'}).waitFor();
+  await page.getByRole('button',{name:'Scratchpad',exact:true}).click();await page.getByRole('button',{name:'A real note',exact:true}).first().click();assert.equal(await page.getByRole('textbox',{name:'Note content'}).innerText(),'A thought worth keeping.');
+  await page.evaluate(()=>{const editor=document.querySelector('#note-editor');editor.innerHTML='<img src=x onerror="window.pwned=true"><script>window.pwned=true</script><b>Safe</b>';editor.dispatchEvent(new Event('input'));});await page.waitForTimeout(700);
+  await page.getByRole('button',{name:'Insights',exact:true}).click();await page.getByRole('heading',{name:'A little each day'}).waitFor();
+  for(const label of ['Style','Transforms','Meetings','Environments','Sharing & access','Settings','Home']){await page.getByRole('button',{name:label,exact:true}).click();await page.waitForTimeout(80);}
+  const calendar=path.join(directory,'calendar.ics'),start=new Date(Date.now()+3600000).toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,''),end=new Date(Date.now()+7200000).toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'');
+  fs.writeFileSync(calendar,['BEGIN:VCALENDAR','BEGIN:VEVENT','UID:nuttype-qa','SUMMARY:Calendar QA meeting',`DTSTART:${start}`,`DTEND:${end}`,'URL:https://meet.example.test/nuttype','END:VEVENT','END:VCALENDAR'].join('\r\n'));
+  await instance.evaluate(({dialog},file)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});},calendar);
+  await page.getByRole('button',{name:'Meetings',exact:true}).click();await page.getByRole('button',{name:'Import calendar .ics',exact:true}).click();await page.getByRole('heading',{name:'Calendar QA meeting',exact:true}).waitFor();
+  const speechToken='T'.repeat(43),tokenFile=path.join(directory,'speech-token'),exported=path.join(directory,'export.json');
+  await page.evaluate(()=>window.nuttype.call('settings',{settings:{speechServer:'http://127.0.0.1:9'}}));
+  assert.equal(await page.evaluate(()=>window.nuttype.call('speech-token',{token:'short'}).then(()=>'saved',error=>error.message)).then(x=>/32 to 200/.test(x)),true);
+  assert.equal((await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken)).speechTokenSet,true);
+  if(process.platform!=='win32')assert.equal(fs.statSync(tokenFile).mode&0o777,0o600);
+  await instance.evaluate(({dialog},file)=>{dialog.showSaveDialog=async()=>({canceled:false,filePath:file});},exported);
+  await page.evaluate(()=>window.nuttype.call('export',{includeContent:true}));
+  for(const file of [path.join(directory,'nuttype.json'),exported])assert.doesNotMatch(fs.readFileSync(file,'utf8'),new RegExp(speechToken));
+  assert.doesNotMatch(JSON.stringify(await page.evaluate(()=>window.nuttype.call('state'))),new RegExp(speechToken));
+  assert.equal((await page.evaluate(()=>window.nuttype.call('settings',{settings:{speechServer:'http://127.0.0.2:9'}}))).speechTokenSet,false);assert.equal(fs.existsSync(tokenFile),false);
+  await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken);assert.equal((await page.evaluate(()=>window.nuttype.call('speech-token',{token:''}))).speechTokenSet,false);
+  await page.evaluate(()=>window.nuttype.call('settings',{settings:{speechServer:'http://127.0.0.1:9'}}));await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken);
+  // Settings form: every field and all five checkboxes belong to it (by form attribute); model search does not.
+  await page.getByRole('button',{name:'Settings',exact:true}).click();
+  assert.deepEqual(await page.evaluate(()=>[...document.getElementById('settings-form').elements].map(x=>x.name).filter(Boolean).sort()),['autoPaste','autoTransform','backend','commandShortcut','context','diarizationModelPath','dictationShortcut','excludedApps','historyDays','language','learnCorrections','llmModel','llmUrl','polishShortcut','retainAudio','scratchpadShortcut','speechServer','speechToken','startup','theme','toggleShortcut']);
+  // The Windows start-at-sign-in warning attaches to this row; a missing id would stop Settings before Save is wired.
+  assert.equal(await page.locator('#startup-row .t3-row-text').count(),1);
+  await page.getByText('Your speech server · then this computer',{exact:true}).waitFor();
+  await page.getByText('Advanced',{exact:true}).click();await page.getByText('Saved for this server. Leave empty to keep.').waitFor();
+  await page.getByLabel('Speech server',{exact:true}).fill('http://127.0.0.3:9');await page.getByRole('button',{name:'Save settings',exact:true}).click();
+  await page.getByText('Paste the device token from that server.').waitFor();
+  // Saved in place: the route row follows main, no redraw.
+  await page.getByText('This computer · speech server has no pairing token',{exact:true}).waitFor();
+  // A token saved with the form leaves the field empty, so a later URL-only save cannot bind it to another server.
+  await page.getByLabel('Speech server token',{exact:true}).fill(speechToken);await page.getByRole('button',{name:'Save settings',exact:true}).click();
+  await page.getByText('Saved for this server. Leave empty to keep.').waitFor();assert.equal(await page.getByLabel('Speech server token',{exact:true}).inputValue(),'');
+  await page.getByRole('button',{name:'Forget token',exact:true}).click();await page.getByText('Paste the device token from that server.').waitFor();assert.equal(await page.getByRole('button',{name:'Forget token',exact:true}).count(),0);assert.equal(fs.existsSync(tokenFile),false);
+  await page.evaluate(()=>window.nuttype.call('settings',{settings:{speechServer:''}}));
+  // Cloud relay card: state carries status only, a bad code is refused before any file or network use.
+  const cloud=(await page.evaluate(()=>window.nuttype.call('state'))).cloud;
+  assert.deepEqual(Object.keys(cloud).sort(),['available','name','paired','pending','relay','selected','signedIn']);assert.equal(cloud.paired,false);
+  assert.match(await page.evaluate(()=>window.nuttype.call('cloud-pair',{code:'nuttype1:bad'}).then(()=>'paired',error=>error.message)),/not a NutType pairing code|system keychain/);
+  assert.equal(fs.existsSync(path.join(directory,'cloud-relay')),false);
+  await page.getByRole('button',{name:'Environments',exact:true}).click();await page.getByRole('heading',{name:'Cloud relay',exact:true}).waitFor();
+  // Environments rows follow main in place: the loopback listener starting and stopping, on a free port.
+  const freePort=await new Promise(done=>{const probe=http.createServer().listen(0,'127.0.0.1',()=>{const {port}=probe.address();probe.close(()=>done(port));});});
+  await page.evaluate(port=>window.nuttype.call('settings',{settings:{relayPort:port,relayEnabled:true}}),freePort);
+  await page.locator('#relay-badge',{hasText:'Relay on'}).waitFor();await page.locator('#relay-text',{hasText:`loopback port ${freePort}`}).waitFor();
+  await page.evaluate(()=>window.nuttype.call('settings',{settings:{relayEnabled:false}}));await page.locator('#relay-badge',{hasText:'Relay off'}).waitFor();
+  // Sharing & access: the relay checkbox lives under Other ways to connect, which stays open when the toggle redraws the page.
+  await page.getByRole('button',{name:'Sharing & access',exact:true}).click();await page.locator('#other-ways > summary').click();
+  await page.locator('#relay-enabled').click();await page.waitForFunction(()=>document.getElementById('relay-enabled')?.checked===true);
+  assert.equal(await page.locator('#other-ways').evaluate(x=>x.open),true);assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.relayEnabled,true);
+  await page.locator('#relay-enabled').click();await page.waitForFunction(()=>document.getElementById('relay-enabled')?.checked===false);
+  await page.getByRole('button',{name:'Environments',exact:true}).click();
+  if(cloud.available){await page.getByLabel('Pairing code',{exact:true}).fill('nuttype1:bad');await page.getByRole('button',{name:'Pair',exact:true}).click();await page.locator('#notice.error').filter({hasText:'not a NutType pairing code'}).waitFor();}
+  else await page.getByText('Unavailable: this computer has no system keychain').waitFor();
+  await page.getByRole('button',{name:'Settings',exact:true}).click();await page.getByText('Advanced',{exact:true}).click();await page.getByLabel('Speech server',{exact:true}).waitFor();await page.getByRole('button',{name:'Home',exact:true}).click();
+  // Speech models card: catalog listed, search, badges and sort (no download in CI).
+  await page.getByRole('button',{name:'Settings',exact:true}).click();await page.locator('#models-body .model-row').first().waitFor();
+  await page.getByLabel('Search models').fill('parakeet unified');
+  const modelRow=page.locator('.model-row',{hasText:'Parakeet Unified English 0.6B'});await modelRow.waitFor();
+  assert.match(await modelRow.innerText(),/Recommended/);assert.equal(await page.locator('.model-row').count(),1);
+  assert.ok(await modelRow.getByRole('button',{name:/^Download/}).isVisible());
+  await page.getByLabel('Search models').fill('');await page.getByLabel('Sort models').selectOption('size');
+  assert.ok(await page.locator('.model-row').count()>5);
+  // A download (held open by the test fetcher) shows Cancel from main's state. While it runs another model is saved
+  // and the language is edited without saving; Cancel ends the download and leaves both. Save can no longer touch the
+  // speech model: the form has no model field.
+  await page.getByRole('button',{name:'Settings',exact:true}).click();await page.locator('#models-body .model-row').first().waitFor();
+  assert.equal(await page.locator('#modelPath').count(),0);
+  await page.getByLabel('Dictation language').fill('fr');
+  await page.getByLabel('Search models').fill('Canary 180M');
+  const canaryRow=page.locator('.model-row',{hasText:'Canary 180M Flash'}),canaryId='handy-computer/canary-180m-flash-gguf';
+  await canaryRow.getByRole('button',{name:/^Download/}).click();await canaryRow.getByRole('button',{name:'Cancel'}).waitFor();
+  const otherModel=path.join(directory,'other.gguf');fs.writeFileSync(otherModel,'');
+  await page.evaluate(modelPath=>window.nuttype.call('settings',{settings:{modelPath}}),otherModel);
+  // The card follows main's state: a model saved elsewhere shows as current without leaving the page.
+  await page.locator('#models-body').getByText('other.gguf',{exact:true}).waitFor();
+  await canaryRow.getByRole('button',{name:'Cancel'}).click();
+  await canaryRow.getByRole('button',{name:/^Download/}).waitFor({timeout:30000});
+  assert.equal(await page.getByLabel('Dictation language').inputValue(),'fr');
+  assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.modelPath,otherModel);
+  // A saved model that later disappears does not block saving other settings; model-use-file refuses non-model paths.
+  const upperModel=path.join(directory,'Upper.GGUF');fs.writeFileSync(upperModel,'');
+  await page.evaluate(modelPath=>window.nuttype.call('settings',{settings:{modelPath}}),upperModel);fs.rmSync(upperModel);
+  await page.evaluate(()=>window.nuttype.call('settings',{settings:{theme:'light'}}));
+  const folderNamedModel=path.join(directory,'folder.gguf'),textFile=path.join(directory,'notes.txt');fs.mkdirSync(folderNamedModel,{recursive:true});fs.writeFileSync(textFile,'x');
+  // Links are never followed; NutType's own model folder is chosen from its rows.
+  const realModels=path.join(directory,'real-models'),linkedModels=path.join(directory,'linked-models');fs.mkdirSync(realModels,{recursive:true});fs.writeFileSync(path.join(realModels,'linked.gguf'),'');fs.symlinkSync(realModels,linkedModels,'junction');
+  assert.match(await page.evaluate(path=>window.nuttype.call('model-use-file',{path}).then(()=>'ok',error=>error.message),path.join(linkedModels,'linked.gguf')),/not a link/);
+  fs.mkdirSync(path.join(directory,'speech-models'),{recursive:true});fs.writeFileSync(path.join(directory,'speech-models','mine.gguf'),'');
+  assert.match(await page.evaluate(path=>window.nuttype.call('model-use-file',{path}).then(()=>'ok',error=>error.message),path.join(directory,'speech-models','mine.gguf')),/use its row/);
+  for(const bad of [folderNamedModel,textFile])assert.match(await page.evaluate(path=>window.nuttype.call('model-use-file',{path}).then(()=>'ok',error=>error.message),bad),/existing GGUF/);
+  await page.evaluate(modelPath=>window.nuttype.call('settings',{settings:{modelPath}}),otherModel);
+  // Started before a window reload: Settings reopened shows Cancel from main's state; a Cancel naming another model
+  // does nothing; the row's Cancel ends it and the card returns to Download.
+  await canaryRow.getByRole('button',{name:/^Download/}).click();await canaryRow.getByRole('button',{name:'Cancel'}).waitFor();
+  await page.reload();await page.getByRole('button',{name:'Settings',exact:true}).click();
+  await page.getByLabel('Search models').fill('Canary 180M');await canaryRow.getByRole('button',{name:'Cancel'}).waitFor();
+  await page.evaluate(()=>window.nuttype.call('model-cancel',{id:'handy-computer/whisper-tiny-gguf'}));
+  assert.equal((await page.evaluate(()=>window.nuttype.call('models-catalog'))).downloading,canaryId);
+  await canaryRow.getByRole('button',{name:'Cancel'}).click();
+  await canaryRow.getByRole('button',{name:/^Download/}).waitFor({timeout:30000});
+  assert.equal((await page.evaluate(()=>window.nuttype.call('models-catalog'))).downloading,undefined);
+  // An active download stays visible whatever the language filter: a Russian-only model with the English list.
+  const gigaId='handy-computer/gigaam-v3-ctc-gguf';
+  await page.evaluate(id=>{window.nuttype.call('model-download',{id}).catch(()=>{});return true;},gigaId);
+  await page.waitForFunction(id=>window.nuttype.call('models-catalog').then(c=>c.downloading===id),gigaId);
+  await page.reload();await page.getByRole('button',{name:'Settings',exact:true}).click();await page.getByLabel('Model language').selectOption('en');
+  const gigaRow=page.locator('.model-row',{hasText:'GigaAM'});await gigaRow.getByRole('button',{name:'Cancel'}).waitFor();
+  await gigaRow.getByRole('button',{name:'Cancel'}).click();await gigaRow.waitFor({state:'detached',timeout:30000});
+  await page.getByRole('button',{name:'Home',exact:true}).click();
+  const toHub=value=>instance.evaluate(({BrowserWindow},value)=>BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().endsWith('/index.html')).webContents.send('nuttype:status',value),value);
+  const speakLabel=()=>page.locator('.speak-key').innerText();
+  for(const [phase,label] of [['starting','Listening…'],['processing','Transcribing…'],['rewriting','Rewriting…'],['recording','Listening…'],['idle','Start dictating']]){await toHub({phase,message:''});await page.waitForFunction(phase=>document.body.dataset.phase===phase,phase);assert.equal((await speakLabel()).trim(),label);}
+  // Microphone order and ten-second test with Chromium fake inputs: no live microphone, nothing written or sent.
+  await page.getByRole('button',{name:'Settings',exact:true}).click();await page.locator('#mic-list li',{hasText:'System default'}).waitFor();
+  const fakeInputs=await page.evaluate(async()=>(await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind==='audioinput'&&!['default','communications'].includes(x.deviceId)).map(x=>({id:x.deviceId,label:x.label})));
+  assert.ok(fakeInputs.length>=1&&fakeInputs.every(x=>x.label));const fake=fakeInputs.at(-1);
+  await page.getByLabel('Connected microphone to add').selectOption(fake.id);await page.getByRole('button',{name:'Add microphone',exact:true}).click();
+  await page.locator('#mic-list li',{hasText:fake.label}).filter({hasText:'Expected first choice'}).waitFor();
+  const gone={kind:'device',id:'unplugged-test-id',label:'Unplugged test mic'};
+  for(const bad of [[{kind:'default'},{kind:'default'}],[gone,gone,{kind:'default'}],[{kind:'device',id:'x',label:'',extra:1},{kind:'default'}],'x'])
+    assert.match(await page.evaluate(order=>window.nuttype.call('mic-priority',{order}).then(()=>'saved',error=>error.message),bad),/microphone|Microphone/);
+  await page.evaluate(order=>window.nuttype.call('mic-priority',{order}),[gone,{kind:'device',id:fake.id,label:fake.label},{kind:'default'}]);
+  assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.microphone,gone.id);
+  await page.getByRole('button',{name:'Home',exact:true}).click();await page.getByRole('button',{name:'Settings',exact:true}).click();
+  await page.locator('#mic-list li',{hasText:'Unplugged test mic'}).filter({hasText:'Not connected'}).waitFor();
+  await page.locator('#mic-list li',{hasText:fake.label}).filter({hasText:'Expected first choice'}).waitFor();
+  await page.getByRole('button',{name:`Move ${fake.label} up`,exact:true}).click();await page.locator('#mic-list li').first().filter({hasText:fake.label}).waitFor();
+  assert.equal(await page.evaluate(()=>document.activeElement?.getAttribute('aria-label')),`Move ${fake.label} down`);
+  const micOrder=[{kind:'device',id:fake.id,label:fake.label},gone,{kind:'default'}];
+  assert.deepEqual((await page.evaluate(()=>window.nuttype.call('state'))).microphones,micOrder);
+  const historyBefore=(await page.evaluate(()=>window.nuttype.call('state'))).history.length,requestsBefore=stubRequests,audioFiles=()=>fs.existsSync(path.join(directory,'audio'))?fs.readdirSync(path.join(directory,'audio')).length:0,audioBefore=audioFiles();
+  await page.evaluate(()=>{const media=navigator.mediaDevices,real=media.getUserMedia.bind(media);window.micStreams=[];media.getUserMedia=async constraints=>{const stream=await real(constraints);window.micStreams.push(stream);return stream;};});
+  await page.getByRole('button',{name:'Record test',exact:true}).click();await page.getByText('Recording up to 10 seconds').waitFor();await page.waitForTimeout(1200);
+  await page.waitForFunction(()=>document.querySelector('#mic-test-level').value>0);
+  await page.getByRole('button',{name:'Stop',exact:true}).first().click();
+  await page.locator('#mic-test-state',{hasText:`recorded with ${fake.label}`}).waitFor();
+  assert.ok(await page.getByRole('button',{name:'Play test',exact:true}).isEnabled());
+  await page.getByRole('button',{name:'Play test',exact:true}).click();await page.locator('#mic-test-state',{hasText:'Playback finished'}).waitFor({timeout:15000});
+  assert.equal(await page.evaluate(()=>window.micStreams.every(stream=>stream.getTracks().every(track=>track.readyState==='ended'))),true);
+  // Navigation releases a running test; dictation started during a test takes the microphone.
+  await page.getByRole('button',{name:'Record test',exact:true}).click();await page.getByText('Recording up to 10 seconds').waitFor();
+  await page.getByRole('button',{name:'Home',exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.micStreams.every(stream=>stream.getTracks().every(track=>track.readyState==='ended'))),true);
+  const micModel=path.join(directory,'mic.gguf');fs.writeFileSync(micModel,'');await page.evaluate(modelPath=>window.nuttype.call('settings',{settings:{modelPath}}),micModel);
+  await page.getByRole('button',{name:'Settings',exact:true}).click();await page.getByRole('button',{name:'Record test',exact:true}).click();await page.getByText('Recording up to 10 seconds').waitFor();
+  await page.evaluate(()=>window.nuttype.call('record',{destination:'draft'}));await page.waitForFunction(()=>document.body.dataset.phase==='recording');
+  await page.locator('#mic-test-state',{hasText:'Test cancelled.'}).waitFor();
+  assert.equal(await page.locator('#status').innerText(),`Listening on ${fake.label}…`);
+  assert.equal(await page.evaluate(()=>window.micStreams.filter(stream=>stream.getTracks().some(track=>track.readyState==='live')).length),1);
+  await page.getByRole('button',{name:'Record test',exact:true}).click();await page.locator('#notice',{hasText:'Finish dictation'}).waitFor();
+  await page.evaluate(()=>window.nuttype.call('cancel'));await page.waitForFunction(()=>document.body.dataset.phase==='idle');
+  assert.equal(audioFiles(),audioBefore);assert.equal(stubRequests,requestsBefore);
+  assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).history.length,historyBefore);
+  // Blank retention never saves as 0 days (0 prunes every dictation): the setting keeps its value.
+  {const before=await page.evaluate(()=>window.nuttype.call('state'));assert.ok(before.settings.historyDays>0);
+    await page.getByRole('button',{name:'Settings',exact:true}).click();await page.getByLabel('History retention · days').fill('');await page.getByRole('button',{name:'Save settings',exact:true}).click();
+    await page.locator('#notice',{hasText:'History retention needs a whole number of days.'}).waitFor();
+    const after=await page.evaluate(()=>window.nuttype.call('state'));assert.equal(after.history.length,before.history.length);assert.equal(after.settings.historyDays,before.settings.historyDays);}
+  // Restore keeps this installation's microphone, also a legacy-only choice, even from an export that clears it.
+  await page.evaluate(()=>window.nuttype.call('settings',{settings:{microphone:'legacy-test-id'}}));
+  const restoreFile=path.join(directory,'restore.json');
+  await instance.evaluate(({dialog},file)=>{dialog.showSaveDialog=async()=>({canceled:false,filePath:file});dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});dialog.showMessageBox=async()=>({response:1});},restoreFile);
+  await page.evaluate(()=>window.nuttype.call('export',{includeContent:true}));assert.equal(JSON.parse(fs.readFileSync(restoreFile,'utf8')).settings.microphone,'');
+  const restoredData=await page.evaluate(()=>window.nuttype.call('import'));
+  assert.equal(restoredData.settings.microphone,'legacy-test-id');assert.deepEqual(restoredData.microphones,[{kind:'device',id:'legacy-test-id',label:''},{kind:'default'}]);
+  await page.evaluate(order=>window.nuttype.call('mic-priority',{order}),micOrder);
+  await page.reload();await page.waitForSelector('.speak-key');
+  const stubModel=path.join(directory,'stub.gguf');fs.writeFileSync(stubModel,'');await page.evaluate(modelPath=>window.nuttype.call('settings',{settings:{modelPath}}),stubModel);
+  // Reload mid-recording loses the capture: main cancels it and the key works again.
+  await page.locator('.speak-key').click();await page.waitForFunction(()=>document.body.dataset.phase==='recording');
+  await page.reload();await page.waitForFunction(()=>document.body.dataset.phase==='idle');assert.equal((await speakLabel()).trim(),'Start dictating');assert.ok(await page.locator('.speak-key').isEnabled());
+  // Mic that never opens leaves main in starting: it gives up after 10 s. That request failing late must not stop the retry's microphone.
+  await page.evaluate(()=>{const media=navigator.mediaDevices,real=media.getUserMedia.bind(media);window.testMedia={real,streams:[]};media.getUserMedia=()=>new Promise((resolve,reject)=>{window.testMedia.reject=reject;});});
+  await page.locator('.speak-key').click();await page.waitForFunction(()=>document.body.dataset.phase==='starting');
+  await page.waitForFunction(()=>document.body.dataset.phase==='idle',null,{timeout:15000});assert.equal(await page.locator('#status').innerText(),'Microphone did not start. Try again.');
+  await page.evaluate(()=>{navigator.mediaDevices.getUserMedia=async constraints=>{const stream=await window.testMedia.real(constraints);window.testMedia.streams.push(stream);return stream;};});
+  await page.locator('.speak-key').click();await page.waitForFunction(()=>document.body.dataset.phase==='recording');
+  assert.equal(await page.evaluate(async()=>{window.testMedia.reject(new Error('Late device failure.'));await new Promise(done=>setTimeout(done,300));return window.testMedia.streams[0].getAudioTracks()[0].readyState;}),'live');
+  await page.evaluate(()=>window.nuttype.call('cancel'));await page.waitForFunction(()=>document.body.dataset.phase==='idle');await page.reload();await page.waitForSelector('.speak-key');
+  // Reload mid-transcription keeps the busy label; a speech server that never answers holds main in processing.
+  await page.evaluate(speechServer=>window.nuttype.call('settings',{settings:{speechServer}}),stubUrl);await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken);
+  await page.locator('.speak-key').click();await page.waitForFunction(()=>document.body.dataset.phase==='recording');await page.waitForTimeout(1500);await page.evaluate(()=>window.nuttype.call('stop'));
+  await page.waitForFunction(()=>document.querySelector('#status').textContent==='Transcribing on speech server…');
+  await page.reload();await page.waitForSelector('.speak-key');assert.equal((await speakLabel()).trim(),'Transcribing…');assert.ok(await page.locator('.speak-key').isDisabled());
+  await page.evaluate(()=>window.nuttype.call('cancel'));await page.waitForFunction(()=>document.body.dataset.phase==='idle');assert.equal((await speakLabel()).trim(),'Start dictating');
+  // Command mode shows Rewriting while the language model edits the last dictation.
+  transcript='make it shorter';const take=async options=>{await page.evaluate(options=>window.nuttype.call('record',options),options);await page.waitForFunction(()=>document.body.dataset.phase==='recording');await page.waitForTimeout(1500);await page.evaluate(()=>window.nuttype.call('stop'));};
+  await take({destination:'draft'});await page.waitForFunction(()=>document.body.dataset.phase==='idle');
+  await page.evaluate(llmUrl=>window.nuttype.call('settings',{settings:{llmUrl,llmModel:'stub'}}),stubUrl);
+  await take({destination:'draft',mode:'command'});await page.waitForFunction(()=>document.body.dataset.phase==='rewriting');
+  assert.equal((await speakLabel()).trim(),'Rewriting…');assert.equal(await page.locator('#status').innerText(),'Applying your edit…');
+  await page.evaluate(()=>window.nuttype.call('cancel'));await page.waitForFunction(()=>document.body.dataset.phase==='idle');
+  await page.evaluate(()=>window.nuttype.call('settings',{settings:{modelPath:'',speechServer:'',llmUrl:'',llmModel:''}}));
+  const snapshot=await page.evaluate(()=>window.nuttype.call('state'));assert.equal(snapshot.dictionary[0].word,'NutType');assert.equal(snapshot.snippets[0].expansion,'Local model demo.');assert.equal(snapshot.notes[0].title,'A real note');assert.ok(!snapshot.notes[0].content.includes('onerror'));assert.ok(!snapshot.notes[0].content.includes('<script'));
+  assert.equal(snapshot.calendar[0].title,'Calendar QA meeting');assert.deepEqual(errors,[]);
+  const overlay=instance.windows().find(window=>window.url().endsWith('/overlay.html'));assert.ok(overlay);
+  await instance.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().endsWith('/overlay.html')).webContents.send('nuttype:result',{text:'Prior synthetic words',warning:'Target unavailable.'}));
+  await overlay.waitForFunction(()=>!document.querySelector('#copy').hidden);
+  await instance.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().endsWith('/overlay.html')).webContents.send('nuttype:result',{warning:'New recording needs recovery.'}));
+  await overlay.waitForFunction(()=>document.querySelector('#copy').hidden);
+  const toOverlay=(channel,value)=>instance.evaluate(({BrowserWindow},[channel,value])=>BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().endsWith('/overlay.html')).webContents.send(channel,value),[channel,value]);
+  await toOverlay('nuttype:status',{phase:'recording',message:'Listening…'});await toOverlay('nuttype:level',0.7);
+  await overlay.waitForFunction(()=>document.querySelector('#state').textContent==='Listening…'&&document.querySelector('#message').textContent===''&&document.querySelector('#level').value===0.7);
+  await toOverlay('nuttype:status',{phase:'processing',message:'Finishing recording…'});
+  await overlay.waitForFunction(()=>document.querySelector('#message').textContent==='Finishing recording…'&&document.querySelector('#level').value===0);
+  await toOverlay('nuttype:status',{phase:'rewriting',message:'Applying your edit…'});
+  await overlay.waitForFunction(()=>document.querySelector('#state').textContent==='Rewriting…'&&document.querySelector('#message').textContent==='Applying your edit…');
+  // Stop using survives a restart even with a discoverable model on disk (auto-selection only on the very first start).
+  fs.mkdirSync(path.join(directory,'models'),{recursive:true});fs.writeFileSync(path.join(directory,'models','parakeet-test.gguf'),'');
+  await page.evaluate(()=>window.nuttype.call('model-stop-using',{}));
+  await instance.close();instance=await launch();const restarted=await electronHub(instance);
+  assert.equal((await restarted.evaluate(()=>window.nuttype.call('state'))).settings.modelPath,'');
+  const restored=await restarted.evaluate(()=>window.nuttype.call('state'));assert.deepEqual(restored.microphones,micOrder);assert.equal(restored.settings.microphone,micOrder[0].id);assert.equal(restored.dictionary[0].word,'NutType');assert.equal(restored.notes[0].title,'A real note');assert.equal(restored.calendar[0].title,'Calendar QA meeting');
+  fs.mkdirSync('artifacts',{recursive:true});await restarted.screenshot({path:'artifacts/desktop-home.png'});console.log('Electron desktop flows pass: vocabulary, snippets, note images/version restore, sanitization, ICS import and actual restart persistence.');
+}finally{
+  // Quit is refused while work is active, and a failed assert can leave a recording: cancel first, then kill the whole tree if quit still hangs.
+  stub.closeAllConnections();stub.close();const child=instance.process();
+  const quit=async()=>{await instance.windows().find(window=>window.url().endsWith('/index.html'))?.evaluate(()=>window.nuttype.call('cancel')).catch(()=>{});await instance.close().catch(()=>{});};
+  let timer;await Promise.race([quit(),new Promise(done=>{timer=setTimeout(done,10000);})]);clearTimeout(timer);
+  if(child.exitCode===null&&child.signalCode===null){if(process.platform==='win32')spawnSync('taskkill',['/PID',String(child.pid),'/T','/F']);else child.kill('SIGKILL');}
+}

@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.squarrel.nuttype.fixture">
+  <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36"/>
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+  <instrumentation android:name=".VoiceFlowTest" android:targetPackage="com.squarrel.nuttype.fixture" android:functionalTest="true"/>
+  <application android:label="NutType synthetic target" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false">
+    <activity android:name=".Fixture" android:exported="true" android:windowSoftInputMode="adjustResize">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+  </application>
+</manifest>

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+artifacts/
+.test-data/
+*.log
+*.gguf
+*.wav
+*.pcm
+*.f32
+mobile/android/build/
+mobile/ios/build/
+.DS_Store
+docs/plans/
+.cache/
+src/sconnect/defaults.json

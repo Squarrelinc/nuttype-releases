@@ -1,0 +1,2 @@
+# Vendored third-party file kept byte-identical to upstream (trailing spaces included).
+src/vendor/qrcodegen.mjs -whitespace

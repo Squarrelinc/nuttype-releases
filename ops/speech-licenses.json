@@ -1,0 +1,294 @@
+{
+ "handy-computer/parakeet-unified-en-0.6b-gguf@7e948f21b7bdbac698d3318db9d350f1096f3b6c": {
+  "license": "nvidia-open-model-license",
+  "url": "https://huggingface.co/nvidia/parakeet-unified-en-0.6b"
+ },
+ "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf@6d44e540bc31b0de1dbe174a3cea87f53a7f22fb": {
+  "license": "openmdw-1.1",
+  "url": "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b"
+ },
+ "handy-computer/canary-180m-flash-gguf@46b86384d1db59108d6e060a0fc00924cb58499f": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/canary-180m-flash"
+ },
+ "handy-computer/cohere-transcribe-03-2026-gguf@dfa4adebb64f3076b7b6b90b721275cc069cb421": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/CohereLabs/cohere-transcribe-03-2026"
+ },
+ "handy-computer/whisper-medium-gguf@ec78f06fded51aa82cde751678b78f76f78c8b7f": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-medium"
+ },
+ "handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf@b3e1c979e3775cbd0a49a65878a0ec7f06789ed7": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602"
+ },
+ "handy-computer/parakeet-ultra-gguf@39eeb55181f0d354fd934f06e92fd8d5037fed8e": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/moondream/parakeet-ultra"
+ },
+ "handy-computer/parakeet-tdt-0.6b-v3-gguf@85ac09ea12fc4b1112fa76810059364bc6adc9de": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3"
+ },
+ "handy-computer/parakeet-tdt-0.6b-v2-gguf@07cee0616125a08ef619729bb47f40ef747e4bc4": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2"
+ },
+ "handy-computer/Qwen3-ASR-0.6B-gguf@e4e16599b900eb0cb36e524514756bb92eb092b7": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B"
+ },
+ "handy-computer/Fun-ASR-MLT-Nano-2512-gguf@0b8f9c7bc545a219658aeb1dd4eeaa55d1cf89f3": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/FunAudioLLM/Fun-ASR-MLT-Nano-2512"
+ },
+ "handy-computer/canary-1b-v2-gguf@58d13c2c0102229aad45f7e19a77ddc42b41dd9a": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/canary-1b-v2"
+ },
+ "handy-computer/canary-qwen-2.5b-gguf@3370d4e2f28cc70eea79dfc9f2f43fb91eef3163": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/canary-qwen-2.5b"
+ },
+ "handy-computer/cohere-transcribe-arabic-07-2026-gguf@715cbe09ca9b60fc1e497db1e4478fa9fcf4ac21": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026"
+ },
+ "handy-computer/Fun-ASR-Nano-2512-gguf@30360f003f99929c1e25c3f6222d02eccb04663c": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512"
+ },
+ "handy-computer/gigaam-v3-e2e-ctc-gguf@075dff81f843cf23d22b4ce943ffdc4dd8650cd7": {
+  "license": "mit",
+  "url": "https://huggingface.co/ai-sage/GigaAM-v3"
+ },
+ "handy-computer/gigaam-v3-e2e-rnnt-gguf@f719d70812344f4d0fb8c11c0887b190501a7465": {
+  "license": "mit",
+  "url": "https://huggingface.co/ai-sage/GigaAM-v3"
+ },
+ "handy-computer/granite-speech-5.0-470m-turboctc-gguf@2b0b44d0d6c8b94a2e4f04a2cf3ec6a5c054463b": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/ibm-granite/granite-speech-5.0-470m-turboctc"
+ },
+ "handy-computer/granite-speech-4.1-2b-gguf@58e7710fd7039ded5a185668eef5f71ca5d9d919": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/ibm-granite/granite-speech-4.1-2b"
+ },
+ "handy-computer/medasr-gguf@6f481df085bb50ae922cea918fb578e664237126": {
+  "license": "other",
+  "url": "https://huggingface.co/google/medasr"
+ },
+ "handy-computer/parakeet-tdt_ctc-110m-gguf@9d66d34f9e1594075c5dd72c90c0f4c321b29f21": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/parakeet-tdt_ctc-110m"
+ },
+ "handy-computer/multitalker-parakeet-streaming-0.6b-v1-gguf@d9ed2931bc10058f79809bd88139a27c2ef09a53": {
+  "license": "nvidia-open-model-license",
+  "url": "https://huggingface.co/nvidia/multitalker-parakeet-streaming-0.6b-v1"
+ },
+ "handy-computer/Qwen3-ASR-1.7B-gguf@92282af1610a2db19d66f2bef1e260f5deca782d": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B"
+ },
+ "handy-computer/SenseVoiceSmall-gguf@4a08b8e900b38a977e32eb08d5d0697d6e72ba04": {
+  "license": "other",
+  "url": "https://huggingface.co/FunAudioLLM/SenseVoiceSmall"
+ },
+ "handy-computer/Voxtral-Mini-3B-2507-gguf@5690205813042c07cbaa86d2a9dcc585fcd31304": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/mistralai/Voxtral-Mini-3B-2507"
+ },
+ "handy-computer/whisper-small-gguf@c0214bd34be9296695486f838e0142f900803159": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-small"
+ },
+ "handy-computer/whisper-large-v3-turbo-gguf@5eaf945c7978e564bae5b28a5b1639dd93c2bfb1": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-large-v3-turbo"
+ },
+ "handy-computer/Breeze-ASR-25-gguf@1e5e8d7295110e1e14e305e9cf7411d82711beaa": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/MediaTek-Research/Breeze-ASR-25"
+ },
+ "handy-computer/whisper-large-v3-gguf@e3e29bee6389c7da4a141406f07bb80ddac5337c": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-large-v3"
+ },
+ "handy-computer/canary-1b-gguf@9661a6a5a46f2f2cb6ff7062fef7b0fbbdb31498": {
+  "license": "cc-by-nc-4.0",
+  "url": "https://huggingface.co/nvidia/canary-1b"
+ },
+ "handy-computer/canary-1b-flash-gguf@bd27c7ef67ca6347ae2f729a130658466beecc85": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/canary-1b-flash"
+ },
+ "handy-computer/gigaam-v3-ctc-gguf@c3c611444004820c21c3b68312a41c83c1e4813b": {
+  "license": "mit",
+  "url": "https://huggingface.co/ai-sage/GigaAM-v3"
+ },
+ "handy-computer/gigaam-v3-rnnt-gguf@8f30356b4607ae2d79353ab7dc9e5eea6dc46b48": {
+  "license": "mit",
+  "url": "https://huggingface.co/ai-sage/GigaAM-v3"
+ },
+ "handy-computer/granite-4.0-1b-speech-gguf@5899f364fb5bc4bae48c54dec8489aff40b70253": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/ibm-granite/granite-4.0-1b-speech"
+ },
+ "handy-computer/granite-speech-4.1-2b-nar-gguf@ca53e8273416eb7e888f19bcebbcb9b6ab3edc17": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/ibm-granite/granite-speech-4.1-2b-nar"
+ },
+ "handy-computer/granite-speech-4.1-2b-plus-gguf@f73a59df77fef89ac0a34bc539d09d756793b065": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/ibm-granite/granite-speech-4.1-2b-plus"
+ },
+ "handy-computer/granite-speech-5.0-470m-turboctc-nc-gguf@fb8091e2c1e50ef67d3e795ee9f84d703343d7c5": {
+  "license": "cc-by-nc-sa-4.0",
+  "url": "https://huggingface.co/ibm-granite/granite-speech-5.0-470m-turboctc-nc"
+ },
+ "handy-computer/moonshine-base-gguf@3ef112378a8cf46ac8b278d9bfa2d15c846704b8": {
+  "license": "mit",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-base"
+ },
+ "handy-computer/moonshine-base-ar-gguf@1ae85af52b16eac8bcebda0287e6195ed1956e86": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-base-ar"
+ },
+ "handy-computer/moonshine-base-ja-gguf@aac5cfff17ae28b6f17ae790a3e309ae0ca5911c": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-base-ja"
+ },
+ "handy-computer/moonshine-base-ko-gguf@03813c71abe85b40cd0671d3cfa420e831d7e333": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-base-ko"
+ },
+ "handy-computer/moonshine-base-uk-gguf@d6ec586909c5209c0c17243dc4f5e55164f85dfb": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-base-uk"
+ },
+ "handy-computer/moonshine-base-vi-gguf@76ccec93f5854ae16d2dab72d5b762fe10c0df81": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-base-vi"
+ },
+ "handy-computer/moonshine-base-zh-gguf@64385c681d79767be73ce8591b4609854ac750c9": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-base-zh"
+ },
+ "handy-computer/moonshine-streaming-medium-gguf@c722a9455a40a1844c3d25267dc84eff61d8dd84": {
+  "license": "mit",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-streaming-medium"
+ },
+ "handy-computer/moonshine-streaming-small-gguf@41444173ed8210852a883e046fadcfba3e7bfbae": {
+  "license": "mit",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-streaming-small"
+ },
+ "handy-computer/moonshine-streaming-tiny-gguf@85ddff612fa3a2cf40b2f745abcfa90ef82f293b": {
+  "license": "mit",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-streaming-tiny"
+ },
+ "handy-computer/moonshine-tiny-gguf@f5c11906eba3f44cf305eed30feb9cbfb0b4b9d0": {
+  "license": "mit",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-tiny"
+ },
+ "handy-computer/moonshine-tiny-ar-gguf@2360cb6893cb523da51875eaffc8050d2ca7b56d": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-tiny-ar"
+ },
+ "handy-computer/moonshine-tiny-ja-gguf@627aae63193d6c47cbdf316346119dcdc65d9b0d": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-tiny-ja"
+ },
+ "handy-computer/moonshine-tiny-ko-gguf@b858a303948b69c8b2442f700e936a07ba5f64da": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-tiny-ko"
+ },
+ "handy-computer/moonshine-tiny-uk-gguf@b4c991eb4223caa4de770843185476b0c86056b4": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-tiny-uk"
+ },
+ "handy-computer/moonshine-tiny-vi-gguf@d97be0111a74a9058689beacc05b38969d2b68aa": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-tiny-vi"
+ },
+ "handy-computer/moonshine-tiny-zh-gguf@2aca379ba0dc978d878b84b76231d5ba5550e738": {
+  "license": "other",
+  "url": "https://huggingface.co/moonshine-ai/moonshine-tiny-zh"
+ },
+ "handy-computer/moss-transcribe-diarize-gguf@6fdfa33aed776bbb0ac11a1a9835634fe6d75dd7": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize"
+ },
+ "handy-computer/nemotron-speech-streaming-en-0.6b-gguf@7d9b719206789e4068d87c6398262ab4dfd4e45d": {
+  "license": "nvidia-open-model-license",
+  "url": "https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b"
+ },
+ "handy-computer/orukeet-gguf@ab8536716c3aa03d49c4c36c0dae6a3da71210b8": {
+  "license": "cc-by-sa-4.0",
+  "url": "https://huggingface.co/oruk/orukeet"
+ },
+ "handy-computer/parakeet-ctc-0.6b-gguf@cdc56f0467ec675a9509a46ef2e83f4c9e49af94": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/parakeet-ctc-0.6b"
+ },
+ "handy-computer/parakeet-ctc-1.1b-gguf@a9607fbeb480b4a66a3e8bd77efc490e8410cdd4": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/parakeet-ctc-1.1b"
+ },
+ "handy-computer/parakeet-primeline-gguf@90880dc372f8cc0025ae7a08d2c887278124a538": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/primeline/parakeet-primeline"
+ },
+ "handy-computer/parakeet-rnnt-0.6b-gguf@6001ebcc1c64dd821cf70b7b4ffdd4d18097760a": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/parakeet-rnnt-0.6b"
+ },
+ "handy-computer/parakeet-rnnt-1.1b-gguf@58c3f5108699a6aba6d6dbb21f8fa153fe7d3f62": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/parakeet-rnnt-1.1b"
+ },
+ "handy-computer/parakeet-tdt_ctc-1.1b-gguf@f1ea20171bfb7a1741e8b695d02e0a9bb2855996": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/parakeet-tdt_ctc-1.1b"
+ },
+ "handy-computer/parakeet-tdt-1.1b-gguf@8c21810615694c53a4f4745996190fcca880f8e5": {
+  "license": "cc-by-4.0",
+  "url": "https://huggingface.co/nvidia/parakeet-tdt-1.1b"
+ },
+ "handy-computer/Voxtral-Small-24B-2507-gguf@3b85044238d7d73b0063c54ee6d0754b5f061795": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/mistralai/Voxtral-Small-24B-2507"
+ },
+ "handy-computer/whisper-base-gguf@e0f69524f648720eca44c024d1d0dbb7027d1fa0": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-base"
+ },
+ "handy-computer/whisper-base.en-gguf@cf0804db15fb341d00c9274b90da9cbb4fe2e5c6": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-base.en"
+ },
+ "handy-computer/whisper-large-gguf@1b99acc257d1a605153c9e4d818a065569a3fdcd": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-large"
+ },
+ "handy-computer/whisper-large-v2-gguf@b64d145562182428ef04ca992b182aec8c61e578": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-large-v2"
+ },
+ "handy-computer/whisper-medium.en-gguf@f25c70d9095dcfdad187ebb3b113d157b414aee8": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-medium.en"
+ },
+ "handy-computer/whisper-small.en-gguf@41b0f75fd44415ba127a5356c5ba9ed450c1debd": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-small.en"
+ },
+ "handy-computer/whisper-tiny-gguf@6687f30c99641ee265df421e582354adbc8848fc": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-tiny"
+ },
+ "handy-computer/whisper-tiny.en-gguf@becb8bcb804405dc97b380a523d9975888820986": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-tiny.en"
+ }
+}

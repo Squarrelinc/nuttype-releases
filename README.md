@@ -1,0 +1,213 @@
+# NutType
+
+Speak. No typing necessary.
+
+Local-model dictation for desktop, with native Android floating bubble, optional Android keyboard, and iPhone app/keyboard source. Speech runs through transcribe.cpp on your machine. Optional local language model handles semantic cleanup, spoken edits, transforms and meeting notes. No hosted transcription account required.
+
+Build status: functional desktop and Android foundation. Feature parity work is still under verification. iPhone build is **unverified**: no Mac/Xcode available. Native Windows paste is **unverified** in noninteractive test conditions. Do not call these checks passed.
+
+## Desktop
+
+Requires Node 22.23 or newer. Install approved dependencies and launch:
+
+```sh
+npm ci
+npm start
+```
+
+First start discovers existing speech GGUF files in `~/.t3/userdata/speech/models`. Choose another GGUF in Settings if needed. Model files stay outside Git. Parakeet English supports English; Qwen-ASR and other models expose their own supported languages after loading.
+
+Settings → Transcription → Models lists downloadable models with accuracy grades, seconds per 30 s of speech, languages, size and weight licence. Grades and speeds are the Handy project's reference measurements, not your hardware. Download (or Download and use, when no model is selected yet) fetches the file from Hugging Face at a pinned revision, following only Hugging Face redirects, and installs it only when its size and SHA-256 match the catalog. Installed models live in `speech-models` in the NutType data folder; NutType checks the whole file again the first time it is used after each start and refuses a file that changed. Use existing copies a model you already have (for example from T3 Code) and checks it the same way. Delete refuses the model in use; press Stop using first. Browse model accepts any other GGUF file, but NutType never follows links: a model path that is or passes through a symlink or junction (for example a Hugging Face cache snapshot) is refused; choose the file itself.
+
+The list is generated from the pinned `@handy-computer/models` package by `node ops/speech-catalog.mjs` (CI checks it with `--check`). Each model's licence was read from its original publisher (`ops/speech-licenses.json`); only Apache-2.0, MIT, CC-BY-4.0, NVIDIA Open Model License and OpenMDW-1.1 models are listed.
+
+Set local language model's OpenAI-compatible base URL and model ID in Settings. Click Find models to verify connection. Loopback, private LAN and Tailscale endpoints are accepted; public cloud endpoints are rejected. Light cleanup works without language model. Medium/high cleanup, transforms, commands, meeting summaries and chat need configured local language model. Errors keep original words.
+
+Use push-to-talk shortcut shown in Settings. Hold to record and release to finish. Double-tap latches hands-free; toggle shortcut starts/stops hands-free directly. Escape cancels while recording. Linux global cancel uses Ctrl+Win+Escape to avoid claiming unmodified Escape across every app.
+
+Features:
+
+- Microphone picker, recording level, cancellation, five-minute dictation limit and CPU/Vulkan selection.
+- Native Windows focus/input helper; Linux shortcuts/input through desktop portals. Copy fallback when safe insertion cannot be verified.
+- Dictionary/pronunciation aliases, exact voice snippets, four app-category styles and custom local transforms.
+- Searchable history, original/cleaned text, explicit correction learning, optional audio playback, retention and recoverable failed recordings.
+- Rich-text Scratchpad, five tabs, image insertion, autosave, versions/restore and text export.
+- Meeting microphone/system-audio capture where supported, pause/resume, timestamped transcript, notes, summaries/actions, chat and reusable skills.
+- Transcript imports: text, SRT, VTT and segment JSON. Calendar import: UTC or floating-time iCalendar; timezone-tagged recurring calendars are not silently reinterpreted.
+- Cross-meeting retrieval, transcript editing, audio playback, backup/import, insights and themes.
+
+Speaker names are editable. Optional local Sortformer detects up to four speakers after meeting capture. Original transcript can be restored. Speaker attribution needs ASR word timestamps, such as Parakeet, and supports recordings up to 60 minutes. Verify labels against audio; overlap and noisy rooms need further real-world checks. First build supports local ICS only; OAuth calendar connections and associated reminder/call-detection automation are deferred. Enterprise SSO/admin and mobile on-device models are not implemented. Phone clients use your private relay; they need access to that host.
+
+### Cloud cleanup (optional)
+
+Cleanup is local by default. If Codex CLI 0.172.0 is installed and signed in with a personal ChatGPT plan (Free, Go, Plus, Pro), Style → Cloud cleanup offers **Use Codex CLI (Luna, low)**. After you confirm a dialog and a short test run passes, each desktop dictation's text goes to OpenAI through your own Codex sign-in, and the cleaned text comes back. Audio never leaves your machine, and neither does text from other apps: nearby text only shapes formatting locally. Phone dictation, spoken edits, transforms and meeting features stay local. Turn it off on the same card. The consent lives in its own file in the data folder, so exports and Restore backup never carry it.
+
+What NutType checks before any text leaves: Codex is on PATH and is the audited version; no managed Codex settings exist (system config and requirements files, the Windows `HKLM\SOFTWARE\Policies\OpenAI\Codex` policy, macOS managed preferences, the cloud settings cache); the Codex account is a personal ChatGPT plan. The cleanup runs with your user config ignored, telemetry, notify, hooks, plugins, apps, MCP servers, memories, web search, image tools, sub-agents and the shell off, a read-only sandbox, an empty temporary folder and a reduced environment (no proxy, base URL or API key variables). Any other result keeps the local cleanup and shows the reason.
+
+Limits you accept by turning it on:
+- Codex always adds your global Codex instructions (`~/.codex/AGENTS.md`) to the request, as in every Codex session.
+- If you switch your Codex sign-in to a work account during the second or two of a dictation, that one dictation could go out under the work account.
+- A few Codex tools cannot be removed by configuration (`exec`, `wait`, `apply_patch`, MCP resource reads); with the settings above every call fails, and `test/cli-real.mjs` checks this.
+- Cleaned text is pasted without a preview when auto-paste is on, so text that misleads the model could change your words.
+- Each dictation takes about 5-15 seconds and counts against your ChatGPT plan's Codex usage.
+- A newer Codex version turns cloud cleanup back into local cleanup until NutType has checked it.
+
+### Linux integration
+
+Linux shortcut portal requires valid installed application identity. Proposed per-user launcher setup:
+
+```sh
+node src/platform/install-linux.mjs
+```
+
+Run only after approval to create `~/.local/share/applications/com.squarrel.nuttype.desktop`. Script preserves any existing file not managed by NutType. Remove managed launcher to undo. In packaged installs, set `NUTTYPE_EXECUTABLE` to installed binary before running setup.
+
+Wayland does not expose active text field through this integration. Enable keyboard input portal permission in Settings. Choose Paste latest in hub, focus writing field, then click Paste on floating bar. For native Undo rewrite, select unchanged rewritten text in original field, then click Undo on bar. Native paste remains unverified. Copy stays available when target cannot be verified.
+
+## Android
+
+Native Java/platform SDK implementation. One third-party library: Bouncy Castle (below), for X25519 on every supported version. Requires Android 9 or newer.
+
+```powershell
+powershell -NoProfile -File mobile/android/build.ps1
+```
+
+Build needs JDK, Android SDK platform `android-36`, and build tools `36.0.0`. Script creates development APK at `mobile/android/build/nuttype-debug.apk`. Debug signing key stays in ignored build directory. APK is not a production release.
+
+Open app, grant microphone permission, and configure private relay URL/device token. Keep your existing keyboard. In Settings allow floating bubble, enable NutType text insertion, then show voice bubble. Bubble appears over eligible text fields while keyboard is visible. Tap to start/stop, or hold while speaking and release to submit. Drag to move it. Password, numeric and banking fields are excluded. Changed targets retain words in History and offer clipboard paste. NutType keyboard remains optional.
+
+Android evidence includes APK build/open, encrypted pairing, relay connection and recovery upload. A physical Android phone passes tap and hold speaker/microphone tests, local ASR, original-field insertion, draft spacing, empty placeholders and password/numeric exclusions. Isolated QA build uses `mobile/android/build.ps1 -Isolated`, separate package `com.squarrel.nuttype.qa` and separate data. Native test preserves enabled accessibility services; interactive helper temporarily suppresses them. Physical speaker tests need explicit microphone/speaker approval and exclusive Device control. Optional custom IME activation remains unverified; primary flow keeps existing keyboard.
+
+## iPhone
+
+**Source only; no Xcode build or device verification.** Native SwiftUI app, keyboard extension, Keychain pairing and shared App Group storage:
+
+```sh
+python mobile/ios/create-project.py
+open mobile/ios/NutType.xcodeproj
+```
+
+On Mac, choose your Apple development team for both targets and enable `group.com.squarrel.nuttype` App Group. Build NutType scheme. Signing or publishing requires a separate owner decision.
+
+iOS forbids microphone access inside keyboard extension. Start explicit keyboard session in companion app, then use keyboard in writing app. Session lasts 15 minutes with visible microphone indicator; audio is discarded until Speak is requested. Session can be ended in app. Existing writing field must still match before result insertion.
+
+Speaker model: [official Sortformer Q8_0](https://huggingface.co/handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf), 139,310,336 bytes, NVIDIA Open Model License. Model stays outside Git. SHA256: `a5dacdc650790266c7a362e54e6bf51952015487edaa606c4e11632bc32442a9`. Select downloaded GGUF as Speaker model in Settings. `node test/diarization.mjs` tests two alternating synthetic voices with real local ASR; `node test/meeting-speakers-desktop.mjs` tests saved audio, detection and transcript restore.
+
+## Private mobile relay
+
+Enable relay in desktop Sharing & access → Other ways to connect, then create one token per device. Token appears once; server stores its hash. Revoking device removes access. Preferences/snippets/dictionary use same authenticated relay.
+
+### Share with my devices
+
+Sharing & access → Share with my tailnet makes the desktop app the dictation server for your phones, with one confirmation. NutType asks your Tailscale for an HTTPS certificate for this computer's tailnet name and serves the relay itself at `https://<machine>.<tailnet>.ts.net:<relay port>/` on this computer's tailnet IPv4 address. It runs no `tailscale serve` and changes no Tailscale, firewall or public setting. Enter that address and a pairing token on the phone.
+
+- Who can connect: devices of this tailnet that Tailscale lists as peers. Devices this computer was shared to (`ShareeNode`), this computer itself, LAN and internet addresses are dropped before TLS. Every request still needs a device pairing token.
+- What it trusts: Tailscale's normal routing. Software running as you or as an administrator is trusted, as it is for the rest of NutType (it can request the same certificate). Routing setups that override Tailscale and mutual sharing between tailnets are not supported. On Linux, Share needs Tailscale's firewall mode set to on, and a regular account may need `sudo tailscale set --operator=$USER` for certificates. Tailscale userspace networking is not supported.
+- The certificate puts this computer's tailnet name in public certificate logs. Tailscale keeps its own certificate cache; NutType keeps the key in memory only.
+- Closing the window keeps sharing; Quit stops it, and so does a crash: nothing stays published. Stop sharing returns the relay to the "Enable relay" setting (the loopback relay below, when checked).
+- With Start NutType when I sign in on, NutType starts hidden in the tray and shares again; if Tailscale is not connected yet, it retries every 15 seconds. The share follows the approved tailnet, device and port: another tailnet, a profile switch or a new relay port needs Share again, and a profile switch is noticed within 45 seconds.
+- IPv4 only. Verified live on Windows; macOS and Linux are covered by tests only.
+
+**Pair a phone with a QR code** (Android). While sharing, Sharing & access → Add a phone → Show QR code. The phone's camera opens NutType, which asks this computer to pair and shows a 6-digit code; type that code on the computer and approve. The phone then saves the share address and its own new device token. The QR code holds a one-time invite valid for 10 minutes, never a token. Until a new pairing is saved, the phone keeps its old one. Another Android app could claim the same link scheme; the typed code is what stops a request you did not make. iPhone pairing by QR is not available yet; pair it with a token as below.
+
+### Loopback relay for your own setup
+
+Relay listens on loopback by default. Use an existing authorized Tailscale HTTPS mapping to reach it from phone. NutType does not change Tailscale, firewall or public exposure automatically. Standalone relay supports explicit TLS certificate/key when binding outside loopback:
+
+```sh
+NUTTYPE_DATA_DIR=/path/to/nuttype-data npm run relay
+```
+
+### Speech server for desktop
+
+A relay on a stronger machine can transcribe desktop dictation too. In desktop Settings, set **Speech server** to that relay's private URL, such as its Tailscale Serve HTTPS address. Then paste a device token paired on that relay. Desktop sends audio to `POST /v1/transcribe` with its own language and up to 500 dictionary words. Relay returns raw text only and keeps no history. Desktop then runs its own clean-up, snippets and history. Token stays in a separate `speech-token` file, mode 600, bound to that server's origin. Exports, backups and the renderer never include it. Changing the server URL removes it. If the speech server fails or is busy, desktop uses the local model and shows a warning, so a local model stays required. Speaker detection always runs locally.
+
+Keep tokens out of Git. Private backup exports omit device credentials and audio. Configured model server runs on your own infrastructure. Cloud relay is opt-in, carries only end-to-end sealed bytes, and is never a fallback for a plain URL.
+
+### Phone through sconnect (optional, Android)
+
+sconnect is a separately run connection service: a sign-in relay (Clerk) plus an agent on this computer that keeps a Cloudflare tunnel up. The relay only hands out short connection credentials; requests go from the phone through the tunnel to the agent, and the agent forwards `/apps/nuttype/...` to NutType. Each request carries a proof signed by the phone's Android Keystore key. The agent adds its own token, which NutType checks; nobody copies a token and the phone never holds one.
+
+Computer, once:
+1. If Share with my devices is on, stop it (sharing moves the listener off loopback).
+2. Sharing & access → Other ways to connect → Enable relay. This starts NutType's loopback listener on `127.0.0.1:<relay port>` (default 8754).
+3. In the sconnect agent config, map `apps.nuttype` to `http://127.0.0.1:<relay port>`; link the agent (sconnect `agent/README.md`).
+4. `node agent/cli.mjs app-token nuttype --generate`, then run the agent. The agent writes a random token into its private state folder (`~/.local/state/sconnect/agent`, or `SCONNECT_AGENT_STATE`); NutType on this computer reads that file and trusts it, on the plain loopback listener only (Linux). Nothing to copy. `app-token nuttype --remove`, unlinking the agent, or revoking the link in sconnect cuts off every phone that uses sconnect. After a new link, run step 4 again.
+
+Phone: Settings → Connection → Account → Sign in. The browser opens with the code filled in; approve it there. With one computer on your account, NutType pins it after checking that NutType answers there. With several, choose one under Transcribe with → Choose; a failed check keeps the computer you had. A computer that leaves your account clears only its pin. Nothing to type. Test checks the route. While ready, every phone request goes through sconnect, with no fallback to other routes. After relinking the computer, use Transcribe with → Choose. Sign out removes the tokens, the pin and the device key.
+
+The sconnect, sign-in and client addresses are built into the APK from the repository variables `SCONNECT_RELAY`, `SCONNECT_CLERK` and `SCONNECT_CLIENT` (`mobile/android/sconnect-defaults.mjs`). A build without them shows "This build has no sconnect service"; other routes work as before.
+
+### Cloud relay (optional)
+
+Reaches the relay host without Tailscale. A small Cloudflare Worker (`relay/worker.mjs`) passes sealed bytes between devices and the host; the host keeps one outbound WebSocket to it and opens no listening port. Every request is end to end encrypted with Noise IK (`src/core/noise.mjs`): the device pins the host's key, the host knows each paired device's key, and the relay cannot read anything, and cannot forge, replay, truncate or reorder without the endpoints noticing. It can still refuse service. Cloudflare sees timing, sizes, IP addresses and the Google account used to sign in.
+
+Status: relay, host side, desktop and Android clients are in place. The iPhone client is source only: it has not been built on a Mac yet.
+
+Host setup (Linux only), with the service stopped:
+
+```sh
+NUTTYPE_DATA_DIR=/path/to/nuttype-data node src/relay.mjs init-cloud   # prints the host token hash for the Worker
+```
+
+The data directory must be mode 700. Start the service with `NUTTYPE_CLOUD_RELAY=https://<relay host>` set. Then, while it runs:
+
+```sh
+node src/relay.mjs pair "Phone"   # one-time pairing code, valid 15 minutes
+node src/relay.mjs devices        # list cloud devices
+node src/relay.mjs revoke <id>    # takes effect on the next request
+```
+
+Treat a pairing code like a password and send it only to yourself: it pins the host's key. Re-pairing a device creates a new record; revoke the old one. Cloud devices live in `cloud-devices.json` in the data directory, never in `nuttype.json`, exports or backups.
+
+Desktop: Environments → Cloud relay. Paste the pairing code and press Pair; your browser opens Google sign-in, then returns to NutType through a one-time listener on `127.0.0.1`. The desktop keeps its key, session token and pairing in a `cloud-relay` file sealed with the system keychain (Electron `safeStorage`), outside `nuttype.json`, exports and backups; it refuses to pair when no keychain protects it (Linux `basic_text`). While paired and in use, dictation goes to the cloud relay first; the Speech server URL above is its fallback only when it is a Tailscale `https://*.ts.net` address, then the local model. "Sign in again" renews an expired session.
+
+Android: Settings → Other ways to connect → Cloud relay. Paste the pairing code and tap Pair; Google sign-in opens in the browser and returns to NutType. The phone's key, session token and pairing are sealed with an Android Keystore key. While paired and in use, every request goes to the cloud relay first; the private relay URL above is its fallback only when it is a Tailscale `https://*.ts.net` address.
+
+iPhone (source, unbuilt): Settings → Cloud relay works like Android. Sign-in runs in an iOS authentication session, so only NutType receives the `com.squarrel.nuttype://auth` return; the record is kept in the Keychain (this device only).
+
+Relay changes go only through `ops/relay/deploy.sh` (see `SHIP.md`): no dashboard edits. Sign-in is Google, limited to the accounts in the Worker's `ALLOWED_SUBS`; session tokens last 90 days. When the relay is down, a device falls back to its saved Tailscale address only if that is an `https://*.ts.net` URL, and only before any sealed byte of the request was sent.
+
+## Verification
+
+```sh
+npm test
+node test/noise-java.mjs
+npm run test:desktop
+npm run test:speech
+node test/voice.mjs
+npm run package
+node test/packaged.mjs
+node test/share-desktop.mjs
+node test/pair-java.mjs
+npm audit
+git diff --check
+```
+
+Speech test generates synthetic speech with platform speech synthesizer and converts it with installed FFmpeg. Voice test uses Chromium fake audio input, never personal microphone. Real local language-model test needs `NUTTYPE_LLM_URL` and `NUTTYPE_LLM_MODEL` environment variables; run `node test/local-llm.mjs`. Share tests need the `openssl` command (Git for Windows ships one). The real Share proof needs Tailscale with HTTPS certificates and another tailnet machine over SSH: `NUTTYPE_REAL_TAILSCALE=1 NUTTYPE_REAL_PEER=<ssh host> node test/share-real.mjs`. The Windows portable sign-in check runs after `npx electron-builder --win portable`: `node test/share-packaged.mjs`.
+
+Release and merge rules live in [`SHIP.md`](SHIP.md).
+
+## Third-party notices
+
+The speech model catalog (`src/core/speech-catalog.json`) is generated from `@handy-computer/models` 0.2.3 (MIT, Handy). Its filters and recommendation rule are adapted from T3 Code (MIT, Copyright (c) 2026 T3 Tools Inc.). Model weights are not bundled; each is downloaded under its own licence, shown in Settings.
+
+The desktop draws pairing QR codes with Project Nayuki's QR Code generator library v1.5.0 (`src/vendor/qrcodegen.mjs`, unchanged apart from one export line), MIT License, copyright (c) Project Nayuki; the full notice is at the top of that file.
+
+The Android app bundles Bouncy Castle 1.86 (`org.bouncycastle:bcprov-jdk18on`, pinned by SHA-256 in `mobile/android/bcprov.sha256`), used only for X25519. Its licence, copied into the APK as `META-INF/LICENSE.md`:
+
+> MIT License (https://opensource.org/licenses/MIT)
+>
+> Copyright (c) 2000-2026 The Legion of the Bouncy Castle Inc. (https://www.bouncycastle.org).
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+> associated documentation files (the "Software"), to deal in the Software without restriction,
+> including without limitation the rights to use, copy, modify, merge, publish, distribute,
+> sub license, and/or sell copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions: The above copyright notice and this
+> permission notice shall be included in all copies or substantial portions of the Software.
+>
+> **THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+> NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+> NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+> DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+> OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.**

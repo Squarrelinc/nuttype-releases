@@ -1,0 +1,81 @@
+{
+  "name": "nuttype",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-model dictation. Speak. No typing necessary.",
+  "type": "module",
+  "main": "src/main.mjs",
+  "desktopName": "com.squarrel.nuttype.desktop",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.mjs",
+    "test:desktop": "node test/desktop.mjs",
+    "test:speech": "node test/speech.mjs",
+    "package": "electron-builder --dir",
+    "dist": "electron-builder",
+    "relay": "node src/relay.mjs"
+  },
+  "dependencies": {
+    "dbus-next": "0.10.2",
+    "transcribe-cpp": "0.4.2"
+  },
+  "devDependencies": {
+    "@handy-computer/models": "0.2.3",
+    "@playwright/test": "1.65.1",
+    "electron": "45.3.3",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "minimatch": "11.0.9",
+    "dbus-next": {
+      "xml2js": "0.6.2",
+      "usocket": {
+        "node-gyp": "13.1.0"
+      }
+    }
+  },
+  "build": {
+    "appId": "com.squarrel.nuttype",
+    "productName": "NutType",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/@transcribe-cpp/**",
+      "node_modules/koffi/**",
+      "src/platform/**"
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Utility",
+      "desktop": {
+        "entry": {
+          "Name": "NutType",
+          "StartupWMClass": "nuttype"
+        }
+      }
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "NutType records your voice for local transcription."
+      }
+    }
+  },
+  "allowScripts": {
+    "koffi@3.3.8": true
+  }
+}
