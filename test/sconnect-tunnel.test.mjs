@@ -267,7 +267,9 @@ test("replace with same runtime while child unregistered restarts child with bac
   assert.equal(f.spawns().length, 1);
   await until(() => f.clock.pending().includes(1000));
   assert.deepEqual(
-    f.clock.pending().filter((d) => d !== 30_000 && d !== 180_000), // poll, replace() wait
+    // poll, replace() wait, and the 2 s pipe reap timer, set only when exit lands before the
+    // output pipes close (timing, often on a loaded runner)
+    f.clock.pending().filter((d) => d !== 30_000 && d !== 180_000 && d !== 2000),
     [1000],
   );
   await f.clock.advance(1000);
