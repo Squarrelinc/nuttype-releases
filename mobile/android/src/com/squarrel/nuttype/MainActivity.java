@@ -188,7 +188,7 @@ public final class MainActivity extends Activity {
   void render(){
     // A rebuilt screen discards any microphone test and its sample.
     MicTest.cancel();micSample=null;micState=null;
-    onResumeChecks.clear();if(draft!=null)draftMemory=draft.getText().toString();draft=null;mic=null;micLabel=null;cancel=null;lastText=null;lastWhen=null;sconnectState=null;routeState=null;testState=null;updateState=null;updateGo=null;updateStop=null;updateCard=false;
+    onResumeChecks.clear();if(draft!=null)draftMemory=draft.getText().toString();draft=null;mic=null;micLabel=null;cancel=null;lastText=null;lastWhen=null;sconnectState=null;routeState=null;testState=null;updateState=null;updateHead=null;updateGo=null;updateStop=null;updateCard=false;
     LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(c.bg);
 
     LinearLayout bar=row();bar.setPadding(dp(20),dp(12),dp(20),dp(8));
@@ -202,7 +202,7 @@ public final class MainActivity extends Activity {
     root.addView(bar);
 
     status=label("",14,c.ink,false);status.setPadding(dp(14),dp(10),dp(14),dp(10));status.setBackground(shape(c.panel,12,c.line));
-    status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);status.setVisibility(View.GONE);
+    status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);status.setVisibility(View.GONE);if(updateNotice!=null)say(updateNotice);
     LinearLayout.LayoutParams statusLayout=new LinearLayout.LayoutParams(-1,-2);statusLayout.setMargins(dp(20),dp(2),dp(20),dp(6));
     root.addView(status,statusLayout);
 
@@ -284,8 +284,7 @@ public final class MainActivity extends Activity {
     content=right;add(speak,wide?0:20,wide?0:12);content=page;
     updateMic();
     if(offer(this)!=null||Data.prefs(this).getInt(Updater.SESSION,-1)>=0){updateCard=true;card(()->{
-      Update.Offer o=offer(this);
-      text(o==null?"Update":"Update available: NutType "+o.tag.substring(1),16).setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+      updateHead=text("",16);updateHead.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
       updateControls();
     });}
 
@@ -578,7 +577,9 @@ public final class MainActivity extends Activity {
   static final Handler UI=new Handler(Looper.getMainLooper());
   static String updateLine="";static boolean updateBusy,updateChecking;static long updateDone=-1,updateSize;
   static final java.util.concurrent.atomic.AtomicBoolean updateCancel=new java.util.concurrent.atomic.AtomicBoolean();
-  TextView updateState;Button updateGo,updateStop;boolean updateCard;
+  TextView updateState,updateHead;Button updateGo,updateStop;boolean updateCard;
+  /** "Updated to" notice: shown again after any page rebuild until the activity pauses. */
+  String updateNotice;
   String versionName(){try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception e){return "";}}
   static Update.Offer offer(Context c){SharedPreferences p=Data.prefs(c);try{return new Update.Release(p.getString("update.tag",null),p.getLong("update.size",0),p.getString("update.sha256",null)).offer();}catch(Exception e){return null;}}
   static void storeOffer(Context c,Update.Release r){SharedPreferences.Editor e=Data.prefs(c).edit();if(r==null)e.remove("update.tag").remove("update.size").remove("update.sha256");else e.putString("update.tag",r.tag).putLong("update.size",r.size).putString("update.sha256",r.sha256);e.commit();}
@@ -590,6 +591,7 @@ public final class MainActivity extends Activity {
     showUpdate();
   }
   void showUpdate(){
+    if(updateHead!=null){Update.Offer o=offer(this);updateHead.setText(o==null?"Update":"Update available: NutType "+o.tag.substring(1));}
     if(updateState==null)return;
     boolean waiting=Data.prefs(this).getInt(Updater.SESSION,-1)>=0;
     String line=updateBusy&&updateDone>=0?"Downloading… "+(updateDone>>20)+" of "+Math.max(1,updateSize>>20)+" MB":!updateBusy&&waiting?"Waiting for Android to finish the install.":updateLine;
@@ -606,7 +608,7 @@ public final class MainActivity extends Activity {
   void updateResume(){
     SharedPreferences p=Data.prefs(this);
     long expect=p.getLong(Updater.EXPECT,0);
-    if(expect>0&&Updater.installedCode(this)>=expect){p.edit().remove(Updater.EXPECT).remove(Updater.SESSION).commit();storeOffer(this,null);Updater.discard(this);updateLine="Updated to NutType "+versionName()+".";}
+    if(expect>0&&Updater.installedCode(this)>=expect){p.edit().remove(Updater.EXPECT).remove(Updater.SESSION).commit();storeOffer(this,null);Updater.discard(this);updateNotice=updateLine="Updated to NutType "+versionName()+".";}
     else if(expect>0&&p.getInt(Updater.SESSION,-1)<0){p.edit().remove(Updater.EXPECT).commit();updateLine="Update not installed.";}
     String message=p.getString(UpdateReceiver.MESSAGE,null);
     if(message!=null){p.edit().remove(UpdateReceiver.MESSAGE).commit();updateLine="Update not installed: "+message;}
@@ -614,6 +616,7 @@ public final class MainActivity extends Activity {
     if(confirm!=null)startActivity((Intent)confirm);
     if(Updater.enabled(this)&&System.currentTimeMillis()-p.getLong("update.checked",0)>12*3600_000L)checkUpdate();
     updateChanged();
+    if(updateNotice!=null)say(updateNotice);
   }
   void checkUpdate(){
     if(updateChecking)return;
@@ -625,7 +628,7 @@ public final class MainActivity extends Activity {
       Update.Release r=found;boolean f=failed;
       UI.post(()->{
         updateChecking=false;
-        if(f){if(!updateBusy)updateLine="Can't reach GitHub, try again.";refreshUpdate();return;}
+        if(f){Data.prefs(app).edit().putLong("update.checked",System.currentTimeMillis()-11*3600_000L).apply();if(!updateBusy)updateLine="Can't reach GitHub, try again.";refreshUpdate();return;}
         Data.prefs(app).edit().putLong("update.checked",System.currentTimeMillis()).apply();
         Update.Decision d=Update.decide(offer(app),r,Updater.installedCode(app));
         if(d!=Update.Decision.INSTALL){storeOffer(app,d==Update.Decision.REPLACE?r:null);Updater.discard(app);}
@@ -672,6 +675,6 @@ public final class MainActivity extends Activity {
   void background(Work work){say("Connecting to your relay…");new Thread(()->{try{String result=work.run();runOnUiThread(()->say(result));}catch(Exception e){runOnUiThread(()->say(e.getMessage()));}}).start();}
   void retry(){background(()->{File file=new File(getFilesDir(),"pending-recording.f32");byte[] bytes=new byte[(int)file.length()];try(DataInputStream input=new DataInputStream(new FileInputStream(file))){input.readFully(bytes);}JSONObject value=Relay.request(this,"/v1/dictate",bytes,"application/octet-stream");Data.append(this,"history",new JSONObject().put("text",value.optString("text")).put("at",System.currentTimeMillis()));file.delete();return "Recording recovered. Open History to copy words.";});}
   void saveDraft(){if(draft!=null)Data.prefs(this).edit().putString("draft",draft.getText().toString()).commit();}
-  @Override protected void onPause(){if(handedOff){super.onPause();return;}if(resumed==this)resumed=null;saveDraft();MicTest.cancel();micSample=null;if(micState!=null)micView("idle","");super.onPause();}
+  @Override protected void onPause(){if(handedOff){super.onPause();return;}if(resumed==this)resumed=null;updateNotice=null;saveDraft();MicTest.cancel();micSample=null;if(micState!=null)micView("idle","");super.onPause();}
   @Override protected void onDestroy(){if(handedOff){super.onDestroy();return;}SConnectApp.onChange(this,null);MicTest.cancel();unregisterReceiver(receiver);if(pairDialog!=null)pairDialog.dismiss();Data.endPairSession(pairSession);super.onDestroy();}
 }
