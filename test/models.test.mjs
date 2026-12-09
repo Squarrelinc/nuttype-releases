@@ -17,6 +17,10 @@ const CATALOG = { models: [ENTRY], roles: {} };
 const HF = `https://huggingface.co/${ENTRY.id}/resolve/${ENTRY.revision}/${ENTRY.filename}`;
 
 function temp(t) { const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nuttype-models-'))); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; }
+// Replace a file with new bytes as a new file. Delete-then-write alone can keep the identity equal: ext4 reuses the
+// inode, a coarse-timestamp kernel the mtime, and Windows reports file ids as rounded numbers. A later mtime always
+// changes it.
+function replace(file, bytes) { const later = new Date(fs.statSync(file).mtimeMs + 3_600_000); fs.rmSync(file); fs.writeFileSync(file, bytes); fs.utimesSync(file, later, later); }
 const ok = (body = BYTES, headers = {}) => new Response(body, { status: 200, headers: { 'content-length': String(body.length), ...headers } });
 function fetcher(routes) { const calls = []; const fn = async (url, options) => { calls.push(url); assert.equal(options.redirect, 'manual'); const route = routes[url]; if (!route) throw new Error(`unexpected ${url}`); return typeof route === 'function' ? route(options) : route; }; fn.calls = calls; return fn; }
 const store = (t, routes = { [HF]: () => ok() }, extra = {}) => { const s = new ModelStore({ dataRoot: temp(t), catalog: CATALOG, fetcher: fetcher(routes), t3Dir: path.join(os.tmpdir(), 'nuttype-no-t3'), ...extra }); return s; };
@@ -180,7 +184,7 @@ test('verification: a changed managed file never reaches the worker, after resta
 
 test('verification: a file replaced after the check started is refused', async t => {
   let s;
-  s = store(t, undefined, { onChecking: () => { const file = path.join(s.dir(), ENTRY.filename); fs.rmSync(file); fs.writeFileSync(file, BYTES); } });
+  s = store(t, undefined, { onChecking: () => { const file = path.join(s.dir(), ENTRY.filename); replace(file, BYTES); } });
   const file = await s.download(ENTRY.id);
   s.verified.clear();
   await assert.rejects(s.verify(file), /changed on disk/);
@@ -189,7 +193,7 @@ test('verification: a file replaced after the check started is refused', async t
   const other = store(t);
   const second = await other.download(ENTRY.id);
   other.verified.clear();
-  other.afterHash = target => { fs.rmSync(target); fs.writeFileSync(target, BYTES); };
+  other.afterHash = target => replace(target, BYTES);
   await assert.rejects(other.verify(second), /changed on disk/);
 });
 
@@ -214,7 +218,7 @@ test('the checked identity travels to the worker, which refuses a file replaced 
   assert.ok(sent);
   assert.equal(speech.workers[0].messages[0].data.refuseLinks, true);
   checkIdentity(file, sent);
-  fs.rmSync(file); fs.writeFileSync(file, BYTES);
+  replace(file, BYTES);
   assert.throws(() => checkIdentity(file, sent), /changed on disk/);
   const outside = path.join(temp(t), 'other.gguf'); fs.writeFileSync(outside, 'x');
   await speech.request('load', { modelPath: outside });
@@ -224,7 +228,7 @@ test('the checked identity travels to the worker, which refuses a file replaced 
 test('every native load checks identity, including the CPU fallback', async t => {
   const file = path.join(temp(t), 'model.gguf'); fs.writeFileSync(file, 'original');
   const expected = identity(fs.statSync(file)), calls = [];
-  const load = async (target, options) => { calls.push(options.backend); if (options.backend === 'auto') { fs.rmSync(target); fs.writeFileSync(target, 'replaced'); throw new Error('gpu failed'); } return 'loaded'; };
+  const load = async (target, options) => { calls.push(options.backend); if (options.backend === 'auto') { replace(target, 'replaced'); throw new Error('gpu failed'); } return 'loaded'; };
   await assert.rejects(loadChecked({ modelPath: file, modelIdentity: expected }, load), /changed on disk/);
   assert.deepEqual(calls, ['auto']);
   assert.equal(await loadChecked({ modelPath: file, modelIdentity: identity(fs.statSync(file)), backend: 'cpu' }, async () => 'loaded'), 'loaded');

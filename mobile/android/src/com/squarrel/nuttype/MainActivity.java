@@ -123,7 +123,7 @@ public final class MainActivity extends Activity {
     background(()->{String result=CloudRelay.finishSignIn(this,data);runOnUiThread(()->{if(tab.equals("Settings"))render();});return result;});
   }
   @Override public void onConfigurationChanged(Configuration next){super.onConfigurationChanged(next);if(handedOff)return;if(tab.equals("Home"))render();}
-  @Override protected void onResume(){super.onResume();if(handedOff)return;for(Runnable check:onResumeChecks)check.run();}
+  @Override protected void onResume(){super.onResume();if(handedOff)return;resumed=this;for(Runnable check:onResumeChecks)check.run();updateResume();}
 
   // ---------- view helpers ----------
   int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}
@@ -188,7 +188,7 @@ public final class MainActivity extends Activity {
   void render(){
     // A rebuilt screen discards any microphone test and its sample.
     MicTest.cancel();micSample=null;micState=null;
-    onResumeChecks.clear();if(draft!=null)draftMemory=draft.getText().toString();draft=null;mic=null;micLabel=null;cancel=null;lastText=null;lastWhen=null;sconnectState=null;routeState=null;testState=null;
+    onResumeChecks.clear();if(draft!=null)draftMemory=draft.getText().toString();draft=null;mic=null;micLabel=null;cancel=null;lastText=null;lastWhen=null;sconnectState=null;routeState=null;testState=null;updateState=null;updateGo=null;updateStop=null;updateCard=false;
     LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(c.bg);
 
     LinearLayout bar=row();bar.setPadding(dp(20),dp(12),dp(20),dp(8));
@@ -283,6 +283,11 @@ public final class MainActivity extends Activity {
     speak.addView(cancel,new LinearLayout.LayoutParams(-2,-2));
     content=right;add(speak,wide?0:20,wide?0:12);content=page;
     updateMic();
+    if(offer(this)!=null||Data.prefs(this).getInt(Updater.SESSION,-1)>=0){updateCard=true;card(()->{
+      Update.Offer o=offer(this);
+      text(o==null?"Update":"Update available: NutType "+o.tag.substring(1),16).setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+      updateControls();
+    });}
 
     JSONObject last=Data.array(this,"history").optJSONObject(0);
     if(last!=null&&!last.optString("text").isEmpty())card(()->{
@@ -386,6 +391,13 @@ public final class MainActivity extends Activity {
     heading("Data on this phone");
     card(()->{
       action("Delete saved audio recovery",3,()->{new File(getFilesDir(),"pending-recording.f32").delete();say("Saved audio deleted.");});
+    });
+
+    heading("App version");
+    card(()->{
+      text("NutType "+versionName(),16);
+      if(!Updater.enabled(this))note("Updates are off in this build.");
+      else{action("Check for updates",0,this::checkUpdate);updateControls();}
     });
   }
 
@@ -560,11 +572,106 @@ public final class MainActivity extends Activity {
     });
   }
 
+  // ---------- updates from the public release repo (plan D6, D8) ----------
+  // State lives in statics so a result that lands while this screen is paused or rebuilt still shows; main thread only.
+  static MainActivity resumed;
+  static final Handler UI=new Handler(Looper.getMainLooper());
+  static String updateLine="";static boolean updateBusy,updateChecking;static long updateDone=-1,updateSize;
+  static final java.util.concurrent.atomic.AtomicBoolean updateCancel=new java.util.concurrent.atomic.AtomicBoolean();
+  TextView updateState;Button updateGo,updateStop;boolean updateCard;
+  String versionName(){try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception e){return "";}}
+  static Update.Offer offer(Context c){SharedPreferences p=Data.prefs(c);try{return new Update.Release(p.getString("update.tag",null),p.getLong("update.size",0),p.getString("update.sha256",null)).offer();}catch(Exception e){return null;}}
+  static void storeOffer(Context c,Update.Release r){SharedPreferences.Editor e=Data.prefs(c).edit();if(r==null)e.remove("update.tag").remove("update.size").remove("update.sha256");else e.putString("update.tag",r.tag).putLong("update.size",r.size).putString("update.sha256",r.sha256);e.commit();}
+  static void refreshUpdate(){MainActivity a=resumed;if(a!=null)a.updateChanged();}
+  void updateControls(){
+    updateState=note("");updateState.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+    updateGo=action("Update",1,this::updateNow);
+    updateStop=action("Cancel download",3,()->updateCancel.set(true));
+    showUpdate();
+  }
+  void showUpdate(){
+    if(updateState==null)return;
+    boolean waiting=Data.prefs(this).getInt(Updater.SESSION,-1)>=0;
+    String line=updateBusy&&updateDone>=0?"Downloading… "+(updateDone>>20)+" of "+Math.max(1,updateSize>>20)+" MB":!updateBusy&&waiting?"Waiting for Android to finish the install.":updateLine;
+    updateState.setText(line);updateState.setVisibility(line.isEmpty()?View.GONE:View.VISIBLE);
+    updateGo.setText(waiting?"Install":"Update");updateGo.setEnabled(!updateBusy);updateGo.setVisibility(offer(this)!=null?View.VISIBLE:View.GONE);
+    updateStop.setVisibility(updateBusy&&updateDone>=0?View.VISIBLE:View.GONE);
+  }
+  /** Redraws the update views; on Home a card that appears or goes needs the page rebuilt. */
+  void updateChanged(){
+    if(tab.equals("Home")&&(offer(this)!=null||Data.prefs(this).getInt(Updater.SESSION,-1)>=0)!=updateCard){render();return;}
+    showUpdate();
+  }
+  /** onResume: outcome of the last install, a deferred confirm screen (D6c), and the check every 12 hours. */
+  void updateResume(){
+    SharedPreferences p=Data.prefs(this);
+    long expect=p.getLong(Updater.EXPECT,0);
+    if(expect>0&&Updater.installedCode(this)>=expect){p.edit().remove(Updater.EXPECT).remove(Updater.SESSION).commit();storeOffer(this,null);Updater.discard(this);updateLine="Updated to NutType "+versionName()+".";}
+    else if(expect>0&&p.getInt(Updater.SESSION,-1)<0){p.edit().remove(Updater.EXPECT).commit();updateLine="Update not installed.";}
+    String message=p.getString(UpdateReceiver.MESSAGE,null);
+    if(message!=null){p.edit().remove(UpdateReceiver.MESSAGE).commit();updateLine="Update not installed: "+message;}
+    Object confirm=UpdateReceiver.PENDING.take(p.getInt(Updater.SESSION,-1));
+    if(confirm!=null)startActivity((Intent)confirm);
+    if(Updater.enabled(this)&&System.currentTimeMillis()-p.getLong("update.checked",0)>12*3600_000L)checkUpdate();
+    updateChanged();
+  }
+  void checkUpdate(){
+    if(updateChecking)return;
+    updateChecking=true;if(!updateBusy)updateLine="Checking for updates…";showUpdate();
+    Context app=getApplicationContext();
+    Updater.WORK.execute(()->{
+      Update.Release found=null;boolean failed=false;
+      try{found=Updater.check(app);}catch(Exception e){failed=true;}
+      Update.Release r=found;boolean f=failed;
+      UI.post(()->{
+        updateChecking=false;
+        if(f){if(!updateBusy)updateLine="Can't reach GitHub, try again.";refreshUpdate();return;}
+        Data.prefs(app).edit().putLong("update.checked",System.currentTimeMillis()).apply();
+        Update.Decision d=Update.decide(offer(app),r,Updater.installedCode(app));
+        if(d!=Update.Decision.INSTALL){storeOffer(app,d==Update.Decision.REPLACE?r:null);Updater.discard(app);}
+        if(!updateBusy)updateLine=d==Update.Decision.DROP?(r==null?"No update is published right now.":"NutType is up to date."):"Update available: NutType "+r.version+".";
+        refreshUpdate();
+      });
+    });
+  }
+  /** Update or Install tap. One attempt at a time: the button stays disabled until the attempt ends (D6b). */
+  void updateNow(){
+    Update.Offer o=offer(this);
+    if(updateBusy||o==null||!Updater.enabled(this))return;
+    if(!getPackageManager().canRequestPackageInstalls()){
+      updateLine="Allow NutType to install apps, then come back and tap Update.";showUpdate();
+      startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName())));return;
+    }
+    updateBusy=true;updateCancel.set(false);updateDone=-1;updateSize=o.size;updateLine="Preparing the update…";showUpdate();
+    Context app=getApplicationContext();
+    Runnable submit=()->Updater.WORK.execute(()->attempt(app,o));
+    if(Data.prefs(this).getInt(Updater.SESSION,-1)>=0)Updater.abandonPending(this,submit);else submit.run();
+  }
+  /** Worker: download (or reuse the cached file), then install; the result goes back to the main thread. */
+  static void attempt(Context app,Update.Offer o){
+    String line;boolean withdrawn=false;
+    try{
+      long[] shown={-1};
+      File apk=Updater.download(app,o.release(),n->{long mb=n>>20;if(mb!=shown[0]){shown[0]=mb;UI.post(()->{updateDone=n;refreshUpdate();});}},updateCancel::get);
+      UI.post(()->{updateDone=-1;updateLine="Getting the install ready…";refreshUpdate();});
+      Updater.install(app,apk,o);
+      line="Confirm the install on Android's screen.";
+    }catch(Update.Withdrawn e){line=e.getMessage();withdrawn=true;}
+    catch(Exception e){line=e.getMessage()==null?"Update failed.":e.getMessage();}
+    String l=line;boolean w=withdrawn;
+    // Withdrawn drops only this attempt's offer (a check may have stored a newer one meanwhile), then asks GitHub again.
+    UI.post(()->{updateBusy=false;updateDone=-1;updateLine=l;
+      if(w&&Update.same(offer(app),o)){storeOffer(app,null);Updater.discard(app);}
+      if(w)Data.prefs(app).edit().remove("update.checked").apply();
+      MainActivity a=resumed;if(w&&a!=null)a.checkUpdate();
+      refreshUpdate();});
+  }
+
   // ---------- background work ----------
   interface Work{String run()throws Exception;}
   void background(Work work){say("Connecting to your relay…");new Thread(()->{try{String result=work.run();runOnUiThread(()->say(result));}catch(Exception e){runOnUiThread(()->say(e.getMessage()));}}).start();}
   void retry(){background(()->{File file=new File(getFilesDir(),"pending-recording.f32");byte[] bytes=new byte[(int)file.length()];try(DataInputStream input=new DataInputStream(new FileInputStream(file))){input.readFully(bytes);}JSONObject value=Relay.request(this,"/v1/dictate",bytes,"application/octet-stream");Data.append(this,"history",new JSONObject().put("text",value.optString("text")).put("at",System.currentTimeMillis()));file.delete();return "Recording recovered. Open History to copy words.";});}
   void saveDraft(){if(draft!=null)Data.prefs(this).edit().putString("draft",draft.getText().toString()).commit();}
-  @Override protected void onPause(){if(handedOff){super.onPause();return;}saveDraft();MicTest.cancel();micSample=null;if(micState!=null)micView("idle","");super.onPause();}
+  @Override protected void onPause(){if(handedOff){super.onPause();return;}if(resumed==this)resumed=null;saveDraft();MicTest.cancel();micSample=null;if(micState!=null)micView("idle","");super.onPause();}
   @Override protected void onDestroy(){if(handedOff){super.onDestroy();return;}SConnectApp.onChange(this,null);MicTest.cancel();unregisterReceiver(receiver);if(pairDialog!=null)pairDialog.dismiss();Data.endPairSession(pairSession);super.onDestroy();}
 }

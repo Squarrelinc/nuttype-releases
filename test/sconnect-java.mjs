@@ -163,8 +163,13 @@ for (const id of ['env-a', 'env-b']) {
 try {
   const classes = path.join(work, 'classes');
   const javac = spawnSync('javac', ['-proc:none', '-encoding', 'UTF-8', '-source', '11', '-target', '11', '-Xlint:-options', '-d', classes, '-cp', jar,
-    'mobile/android/crypto/com/squarrel/nuttype/Noise.java', 'mobile/android/crypto/com/squarrel/nuttype/CloudFlow.java', 'mobile/android/crypto/com/squarrel/nuttype/SConnect.java', 'test/SConnectCheck.java'], { cwd: root, encoding: 'utf8' });
+    'mobile/android/crypto/com/squarrel/nuttype/Noise.java', 'mobile/android/crypto/com/squarrel/nuttype/CloudFlow.java', 'mobile/android/crypto/com/squarrel/nuttype/SConnect.java', 'test/SConnectCheck.java',
+    'mobile/android/crypto/com/squarrel/nuttype/Update.java', 'test/UpdateCheck.java'], { cwd: root, encoding: 'utf8' });
   if (javac.error || javac.status !== 0) throw new Error(`javac (JDK 11+) failed:\n${javac.error?.message ?? ''}${javac.stdout}${javac.stderr}`);
+  // Phone updater (Update.java): no fakes needed, its network is faked inside the check.
+  const update = spawnSync('java', ['-cp', classes, 'com.squarrel.nuttype.UpdateCheck'], { cwd: root, encoding: 'utf8' });
+  if (update.status !== 0) throw new Error(`UpdateCheck failed (${update.status}):\n${update.stdout}${update.stderr}`);
+  process.stdout.write(update.stdout);
   const java = spawn('java', ['-cp', [classes, jar].join(path.delimiter), 'com.squarrel.nuttype.SConnectCheck', clerk, relay, agents['env-a'], agents['env-b']], { cwd: root });
   let stdout = '', stderr = ''; java.stdout.on('data', d => { stdout += d; }); java.stderr.on('data', d => { stderr += d; });
   const code = await new Promise(resolve => java.on('close', resolve));
