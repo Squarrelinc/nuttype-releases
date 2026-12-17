@@ -177,6 +177,21 @@ function accountView(){
   el.innerHTML=a.state==='signed-out'&&a.note?html(text):text;$('account-actions').innerHTML=actions;
 }
 function environmentView(){accountView();if(!$('relay-text'))return;$('relay-text').textContent=relayText();$('relay-badge').textContent=state.relayRunning?'Relay on':'Relay off';}
+// App updates: main owns the state; progress arrives as its own event so the Settings form is never rebuilt.
+function updateView(){
+  const box=$('update-body'),u=state.update;if(!box||!u)return;
+  const status=!u.enabled?'Updates install from inside NutType only in the released Windows and Linux apps.'
+    :u.busy?`Downloading NutType ${html(u.latest?.version)}…`
+    :u.error?`<span class="error">${html(u.error)}</span>`
+    :u.ready?`NutType ${html(u.latest?.version)} is downloaded and checked. Restart when you are ready; your data stays.`
+    :u.checking?'Checking for updates…'
+    :u.latest?`NutType ${html(u.latest.version)} is available (${megabytes(u.latest.size)}). Your data stays.`
+    :'You have the latest version, as of the last check.';
+  const controls=!u.enabled?'':u.busy?`<progress id="update-progress" max="${u.latest?.size??1}" value="0"></progress>${button('Cancel download','update-cancel')}`
+    :u.ready?button('Restart to update','update-restart','','class="primary"')
+    :`${u.latest?button('Download update','update-download','','class="primary"'):''}${button('Check for updates','update-check','',u.checking?'disabled':'')}`;
+  box.innerHTML=row(`NutType ${html(u.version)}`,`<span aria-live="polite">${status}</span>`,`<div class="toolbar">${controls}</div>`);
+}
 function settings(){
   const s=state.settings;loadModels().catch(()=>{});drawMicrophones().catch(error=>notice(error.message,true));
   const select=(id,options,value)=>`<select id="${id}" name="${id}" form="settings-form">${options.map(([v,l])=>`<option value="${html(v)}" ${v===value?'selected':''}>${html(l)}</option>`).join('')}</select>`;
@@ -218,7 +233,9 @@ function settings(){
     row('Start NutType when I sign in','',toggle('startup',s.startup),'startup',' id="startup-row"')+
     row('Excluded apps','One per line. NutType refuses dictation in matching app names or window titles.',input('excludedApps',s.excludedApps.join('\n'),'textarea'),'excludedApps'))}
   <div class="actions"><button type="submit" form="settings-form" class="primary">Save settings</button></div>
+  ${section('Updates',`<div id="update-body"></div>`)}
   ${section('Data',row('Your data travels with you','Backups exclude device tokens and audio files.',`<div class="toolbar">${button('Export preferences','export')}${button('Export with notes/history','export-content')}${button('Restore backup','import')}</div>`))}`;
+  updateView();
   if(state.loginNote){const note=document.createElement('small');note.className='warning';note.textContent=state.loginNote;$('startup-row').querySelector('.t3-row-text').append(note);}
   $('settings-form').onsubmit=async event=>{event.preventDefault();
     // Blank or partial retention would become 0 days and prune history: refuse it before anything is saved.
@@ -427,6 +444,10 @@ document.addEventListener('click',async event=>{
       case 'copy-share-url':await call('copy',{text:state.share.url});notice('Address copied.');break;
       case 'cloud-forget':if(confirm('Forget the cloud relay pairing on this computer? Also revoke this device on the relay host.')){await call('cloud-forget');await refresh();}break;
       case 'linux-input':await call('enable-linux-input');notice('Desktop input permission granted.');break;
+      case 'update-check':await call('update-check');break;
+      case 'update-cancel':await call('update-cancel');break;
+      case 'update-download':await call('update-download');break;
+      case 'update-restart':await call('update-restart');break;
       case 'export':await call('export');notice('Preferences exported.');break;
       case 'export-content':await call('export',{includeContent:true});notice('Backup exported.');break;
       case 'import':await call('import');await refresh();break;
@@ -466,7 +487,8 @@ $('undo-rewrite').onclick=async()=>{try{
 // An invalid Settings field inside closed Advanced: open it so the browser can point at the field instead of refusing silently.
 document.addEventListener('invalid',event=>{const box=event.target.closest?.('details');if(box)box.open=true;},true);
 api.on('navigate',next=>navigate(next));api.on('error',message=>notice(message,true));
-api.on('changed',()=>refresh(!['scratchpad','settings','meetings','sharing','environments','transforms'].includes(page)).then(()=>{speechView();environmentView();if(page==='sharing'){shareCard();if(!state.pairAvailable&&pairView){pairView=null;pairCard();}else if(!pairView)pairCard();}if($('models-body'))return loadModels();}).catch(()=>{}));
+api.on('changed',()=>refresh(!['scratchpad','settings','meetings','sharing','environments','transforms'].includes(page)).then(()=>{speechView();environmentView();if(page==='sharing'){shareCard();if(!state.pairAvailable&&pairView){pairView=null;pairCard();}else if(!pairView)pairCard();}updateView();if($('models-body'))return loadModels();}).catch(()=>{}));
+api.on('update-progress',({bytes})=>$('update-progress')?.setAttribute('value',bytes));
 // Every download end (success, failure or cancel, also one started before a reload) refreshes the Models card.
 api.on('models-changed',()=>{if($('models-body'))loadModels().catch(()=>{});});
 api.on('model-progress',({id,bytes})=>{modelProgress[id]=bytes;const row=[...document.querySelectorAll('[data-model]')].find(node=>node.dataset.model===id);row?.querySelector('progress')?.setAttribute('value',bytes);});

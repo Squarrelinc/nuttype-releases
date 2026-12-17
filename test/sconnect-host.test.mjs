@@ -371,8 +371,8 @@ test('main refuses work while quit waits: no phase leaves idle, only state and c
   const main = fs.readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
   assert.match(main, /async function invoke\(action,input=\{\}\)\{\n.*\n  if\(sconnect\?\.quitting&&!QUIT_SAFE\.has\(action\)\)throw/);
   assert.match(main, /function shortcut\(action,pressed\)\{\n  if\(sconnect\?\.quitting\)return;/);
-  // Work that awaited (target context) before starting still cannot leave idle: the one gate is setStatus.
-  assert.match(main, /const setStatus=\(phase,message\)=>\{if\(phase!=='idle'&&sconnect\?\.quitting\)throw new Error\('NutType is quitting\.'\);status=/);
+  // Work that awaited (target context) before starting still cannot leave idle: the one gate is setStatus (also while an update restarts).
+  assert.match(main, /const setStatus=\(phase,message\)=>\{if\(phase!=='idle'&&\(sconnect\?\.quitting\|\|updateQuitting\)\)throw new Error\('NutType is quitting\.'\);status=/);
   assert.ok(!/operation=new AbortController\(\);setStatus\('rewriting'/.test(main), 'rewrite claims no operation before the gate');
 });
 

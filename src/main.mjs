@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { Store, validateSettings, validateState, boundedString } from './core/store.mjs';
 import { validatePriority, priorityOf, legacyMicrophone } from './core/microphones.mjs';
 import { Speech, discoverModels } from './core/speech.mjs';
@@ -22,6 +22,7 @@ import { RelayHost, ShareConsent, findTailscale, runner, identity } from './core
 import { transcribeAudio, serverOrigin, routePlan } from './core/remote.mjs';
 import { CliCleanup, CODEX } from './core/cli-cleanup.mjs';
 import { CloudConsent } from './core/cloud-consent.mjs';
+import { Updater, relaunchCommand } from './core/update.mjs';
 import { CLOUD_FILE, parsePairingCode, checkStorage, readCloud, writeCloud, newPending, dropToken, cloudTranscribe, bind, signIn } from './core/cloud.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
@@ -41,6 +42,9 @@ const NO_TAILSCALE='Install Tailscale and sign in to share.';
 // Test only (QA emulator): QR pairing on the loopback relay at this URL, with the QA app's scheme.
 const testPairUrl=testMode?process.env.NUTTYPE_TEST_PAIR_URL:undefined;
 let pairing,sconnect;
+let updater,updateTarget,updateQuitting=false,aiWork=0;
+// Meeting language-model and speaker work: no status phase, so the update's busy check counts it here.
+const AI_WORK=new Set(['meetings-chat','meeting-skill','meeting-diarize','meeting-summary','meeting-chat']);
 // Build-time sconnect values (src/sconnect/defaults.json, written by CI); none: this build has no sign-in.
 const sconnectDefaults=()=>{try{return JSON.parse(fs.readFileSync(new URL('./sconnect/defaults.json',import.meta.url),'utf8'));}catch{return {};}};
 // Windows portable builds run from a temporary folder: register the launcher itself. Same path and arguments to enable and disable.
@@ -58,7 +62,7 @@ const dataRoot=()=>app.getPath('userData');
 const audioRoot=()=>path.join(dataRoot(),'audio');
 const send=(channel,data)=>{for(const window of [hub,overlay])if(window&&!window.isDestroyed())window.webContents.send(channel,data);};
 // Quit waits for the connector: nothing may leave idle then, even work that awaited before starting (it would veto quit).
-const setStatus=(phase,message)=>{if(phase!=='idle'&&sconnect?.quitting)throw new Error('NutType is quitting.');status={phase,message};send('nuttype:status',status);};
+const setStatus=(phase,message)=>{if(phase!=='idle'&&(sconnect?.quitting||updateQuitting))throw new Error('NutType is quitting.');status={phase,message};send('nuttype:status',status);};
 const broadcast=()=>send('nuttype:changed',{});
 // One rule for a model file chosen by path: an existing regular file ending in .gguf (any case).
 const isModelFile=file=>file.toLowerCase().endsWith('.gguf')&&!!fs.statSync(file,{throwIfNoEntry:false})?.isFile();
@@ -94,7 +98,7 @@ const transcribe=(audio,vocabulary,signal)=>{
   const cloud=cloudSelected();
   return transcribeAudio({settings:store.state.settings,credential:speechCredential(),local:payload=>speech.request('transcribe',payload),audio,vocabulary,signal,cloud:cloud?options=>cloudTranscribe({cloud,...options,onSignIn:cloudSignedOut}):undefined});
 };
-function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?.status()??null,route:(({kind,fallback,note})=>({kind,fallback,note}))(routePlan({settings:store.state.settings,credential:speechCredential(),cloud:!!cloudSelected()})),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
+function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?.status()??null,route:(({kind,fallback,note})=>({kind,fallback,note}))(routePlan({settings:store.state.settings,credential:speechCredential(),cloud:!!cloudSelected()})),update:updater?.state(),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
 function showHub(page){hub.show();hub.focus();if(page)hub.webContents.send('nuttype:navigate',page);}
 function showOverlay(){if(overlay&&!overlay.isDestroyed()){overlay.showInactive();overlay.setAlwaysOnTop(true,'floating');}}
 function audioPath(name){if(typeof name!=='string'||!/^[-a-zA-Z0-9_.]+\.(wav|f32)$/.test(name))throw new Error('Invalid recording reference.');return path.join(audioRoot(),name);}
@@ -340,6 +344,25 @@ async function invoke(action,input={}){
       return consent.enable(async()=>(await dialog.showMessageBox(hub,{type:'question',buttons:['Cancel',`Send text to ${CODEX.company}`],defaultId:0,cancelId:0,message:`Use ${CODEX.label} (${CODEX.modelLabel}) for cleanup?`,detail:`Sends each dictation's text, never audio and never text from other apps, to ${CODEX.company} through your Codex sign-in (${CODEX.modelLabel}). Codex also sends your global Codex instructions (AGENTS.md), as in every Codex session. Phone dictation stays local. Turn off any time.`})).response===1);
     }
     case 'cli-cleanup-off':consent.disable();return true;
+    case 'update-check':return updater?.check();
+    case 'update-cancel':updater?.cancel();return true;
+    // Install returns only while nothing records or works; the helper swaps in the new copy once this process and its launcher have exited.
+    case 'update-download':if(!updater)throw new Error('NutType is still starting.');await updater.download();return true;
+    case 'update-restart':{
+      if(!updater)throw new Error('NutType is still starting.');
+      // From the busy check to quit nothing new starts, also while GitHub confirms the release: setStatus and meeting
+      // AI work refuse while updateQuitting, and the relay's one speech slot stays taken, so no dictation or phone
+      // transcription can finish only to be cut off by the quit. A failed confirm hands both back.
+      const idle=!meeting&&status.phase==='idle'&&!operation&&!modelDownload&&!aiWork&&!sconnect?.quitting;
+      if(!idle||!service.claim())throw new Error('Stop recording or cancel the current action, then restart to update.');
+      updateQuitting=true;
+      let staged;try{staged=await updater.confirm();}catch(error){updateQuitting=false;service.release();throw error;}
+      // Windows: also the portable launcher (the parent), which holds the exe until it exits.
+      const next=relaunchCommand(process.platform,process.platform==='win32'?[process.pid,process.ppid]:[process.pid],staged,updateTarget);
+      // Quit only once the helper runs: a helper that cannot start leaves NutType open with the reason; restart can be retried.
+      try{await new Promise((resolve,reject)=>{const child=spawn(next.command,next.args,next.options);child.once('spawn',()=>{child.unref();resolve();});child.once('error',reject);});}
+      catch(error){updateQuitting=false;service.release();throw new Error(`The update helper could not start (${error.message}).`);}
+      app.isQuitting=true;app.quit();return true;}
     case 'test-shortcut':if(!testMode)throw new Error('Unsupported action.');shortcut(input.action,true);return true;
     case 'models-catalog':return modelsState();
     case 'model-download':{
@@ -573,7 +596,10 @@ else{
     ipcMain.handle('nuttype:invoke',async(event,action,input)=>{
       const valid=[pathToFileURL(renderer).href,pathToFileURL(overlayFile).href];
       if(!valid.includes(event.senderFrame?.url)||event.senderFrame!==event.sender.mainFrame)throw new Error('Untrusted caller.');
-      return invoke(action,input);
+      // Once an update is restarting, no new meeting or model work starts; until then the update waits for it.
+      if(updateQuitting&&(AI_WORK.has(action)||action==='meeting-create'||action==='model-download'))throw new Error('NutType is restarting to update.');
+      if(!AI_WORK.has(action))return invoke(action,input);
+      aiWork++;try{return await invoke(action,input);}finally{aiWork--;}
     });
     const icon=nativeImage.createFromPath(appIcon).resize({width:32,height:32});
     // Headless Ozone has no display server; GTK aborts if a tray icon is created there.
@@ -585,6 +611,9 @@ else{
     if(!testMode){try{desktop=await createDesktop(bindings());desktop.on('pressed',action=>shortcut(action,true));desktop.on('released',action=>shortcut(action,false));desktop.on('warning',message=>send('nuttype:error',message));}catch(error){send('nuttype:error',`Native shortcuts unavailable: ${error.message}`);}}
     await relayHost.transition();broadcast();
     sconnect.start();
+    // In-app update: released Windows portable exe and Linux AppImage only. The launcher path stays the same after a swap.
+    updateTarget=!testMode&&app.isPackaged?{win32:process.env.PORTABLE_EXECUTABLE_FILE,linux:process.env.APPIMAGE}[process.platform]:undefined;
+    updater=new Updater({platform:process.platform,target:updateTarget,version:app.getVersion(),onChange:()=>broadcast(),onProgress:(bytes,size)=>send('nuttype:update-progress',{bytes,size})});updater.start();broadcast();
   }).catch(error=>{dialog.showErrorBox('NutType cannot start',error.message);app.quit();});
 }
 app.on('before-quit',event=>{if(meeting||status.phase!=='idle'){event.preventDefault();app.isQuitting=false;showHub(meeting?'meetings':undefined);send('nuttype:error','Stop recording or cancel current action before quitting. Your words stay recoverable.');return;}if(sconnect?.holdQuit(event,app))return;app.isQuitting=true;relayHost?.quit();desktop?.close();speech.close();globalShortcut.unregisterAll();});

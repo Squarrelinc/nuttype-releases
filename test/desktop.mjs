@@ -55,6 +55,9 @@ try{
   // Settings form: every field and all five checkboxes belong to it (by form attribute); model search does not.
   await page.getByRole('button',{name:'Settings',exact:true}).click();
   assert.deepEqual(await page.evaluate(()=>[...document.getElementById('settings-form').elements].map(x=>x.name).filter(Boolean).sort()),['autoPaste','autoTransform','backend','commandShortcut','context','diarizationModelPath','dictationShortcut','excludedApps','historyDays','language','learnCorrections','llmModel','llmUrl','polishShortcut','retainAudio','scratchpadShortcut','speechServer','speechToken','startup','theme','toggleShortcut']);
+  // Test and development runs never update themselves: the card says so and Check for updates is refused.
+  await page.locator('#update-body',{hasText:'only in the released Windows and Linux apps'}).waitFor();
+  await assert.rejects(page.evaluate(()=>window.nuttype.call('update-check')),/Updates are off in this build/);
   // The Windows start-at-sign-in warning attaches to this row; a missing id would stop Settings before Save is wired.
   assert.equal(await page.locator('#startup-row .t3-row-text').count(),1);
   await page.getByText('Your speech server · then this computer',{exact:true}).waitFor();

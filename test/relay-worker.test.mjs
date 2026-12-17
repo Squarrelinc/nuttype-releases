@@ -97,7 +97,7 @@ async function signIn(r, { client = 'android', port, claims = {}, sub = 'sub-a',
 
 test('sign-in: callback checks cookie, state and ID token; only an allowed account gets an app code (R5)', async () => {
   const r = relay();
-  const expired = await signIn(r, { tamper: c => c.slice(0, -2) + (c.endsWith('A') ? 'B' : 'A') + c.slice(-1) });
+  const expired = await signIn(r, { tamper: c => c.slice(0, -2) + (c.at(-2) === 'A' ? 'B' : 'A') + c.slice(-1) });
   assert.equal(expired.cb.status, 400); assert.equal(expired.calls.length, 0, 'tampered cookie never reaches Google');
   for (const claims of [{ nonce: 'other' }, { aud: 'someone-else' }, { iss: 'https://evil.example' }, { exp: 1 }]) {
     const res = await signIn(r, { claims });

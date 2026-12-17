@@ -39,7 +39,9 @@ public final class MainActivity extends Activity {
   Button mic;
   TextView micLabel,lastText,lastWhen;
   String draftMemory,lastValue="";
-  Button cancel;
+  // Tap mode shows Cancel and Done beside the mic; hold mode records while held and finishes on release.
+  Button cancel,done;boolean held;
+  final Runnable holdStart=()->{if(!this.recording&&!this.working&&this.mic!=null){held=true;this.mic.getParent().requestDisallowInterceptTouchEvent(true);toggle();updateMic();}};
   boolean recording=false,working=false,keepError=false,wide=false;
   String tab="Home",words="dictionary",styleCategory="personal";
   final List<Runnable> onResumeChecks=new ArrayList<>();
@@ -166,7 +168,7 @@ public final class MainActivity extends Activity {
     return add(v,0,4);
   }
   AlertDialog.Builder dialog(){return new AlertDialog.Builder(this,c.dark?android.R.style.Theme_DeviceDefault_Dialog_Alert:android.R.style.Theme_DeviceDefault_Light_Dialog_Alert);}
-  void say(String message){if(status==null)return;status.setText(message==null?"":message);status.setVisibility(message==null||message.isEmpty()?View.GONE:View.VISIBLE);}
+  void say(String message){if(updateNotice!=null&&!updateNotice.equals(message))updateNotice=null;if(status==null)return;status.setText(message==null?"":message);status.setVisibility(message==null||message.isEmpty()?View.GONE:View.VISIBLE);}
   boolean plainPaired(){try{return Data.pairing(this).paired();}catch(Exception e){return false;}}
   String pairedUrl(){try{return Data.pairing(this).url;}catch(Exception e){return "";}}
   boolean paired(){return route()!=Routes.Route.NONE;}
@@ -188,7 +190,7 @@ public final class MainActivity extends Activity {
   void render(){
     // A rebuilt screen discards any microphone test and its sample.
     MicTest.cancel();micSample=null;micState=null;
-    onResumeChecks.clear();if(draft!=null)draftMemory=draft.getText().toString();draft=null;mic=null;micLabel=null;cancel=null;lastText=null;lastWhen=null;sconnectState=null;routeState=null;testState=null;updateState=null;updateHead=null;updateGo=null;updateStop=null;updateCard=false;
+    onResumeChecks.clear();if(draft!=null)draftMemory=draft.getText().toString();draft=null;mic=null;micLabel=null;cancel=null;done=null;lastText=null;lastWhen=null;sconnectState=null;routeState=null;testState=null;updateState=null;updateHead=null;updateGo=null;updateStop=null;updateCard=false;
     LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(c.bg);
 
     LinearLayout bar=row();bar.setPadding(dp(20),dp(12),dp(20),dp(8));
@@ -275,12 +277,21 @@ public final class MainActivity extends Activity {
 
     LinearLayout speak=new LinearLayout(this);speak.setOrientation(LinearLayout.VERTICAL);speak.setGravity(Gravity.CENTER_HORIZONTAL);
     mic=new Button(this);mic.setStateListAnimator(null);mic.setOnClickListener(v->toggle());
-    speak.addView(mic,new LinearLayout.LayoutParams(dp(wide?72:104),dp(wide?72:104)));
+    mic.setOnTouchListener((v,e)->{
+      if(e.getAction()==MotionEvent.ACTION_DOWN){held=false;if(!recording&&!working)UI.postDelayed(holdStart,ViewConfiguration.getLongPressTimeout());}
+      else if(e.getAction()==MotionEvent.ACTION_MOVE&&!held){float s=ViewConfiguration.get(this).getScaledTouchSlop();if(e.getX()<-s||e.getY()<-s||e.getX()>v.getWidth()+s||e.getY()>v.getHeight()+s)UI.removeCallbacks(holdStart);}
+      else if(e.getAction()==MotionEvent.ACTION_UP){UI.removeCallbacks(holdStart);if(held){held=false;v.setPressed(false);if(recording)toggle();updateMic();return true;}}
+      else if(e.getAction()==MotionEvent.ACTION_CANCEL){UI.removeCallbacks(holdStart);if(held){held=false;if(recording)cancelRecording();}}
+      return false;
+    });
+    cancel=control(R.drawable.ic_close,"Cancel dictation",c.panel,c.ink,this::cancelRecording);
+    done=control(R.drawable.ic_check,"Finish dictation",c.ink,c.bg,()->{if(recording)toggle();});
+    LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER);
+    LinearLayout.LayoutParams micAt=new LinearLayout.LayoutParams(dp(wide?72:104),dp(wide?72:104));micAt.leftMargin=micAt.rightMargin=dp(16);
+    row.addView(cancel,new LinearLayout.LayoutParams(dp(48),dp(48)));row.addView(mic,micAt);row.addView(done,new LinearLayout.LayoutParams(dp(48),dp(48)));
+    speak.addView(row);
     micLabel=label("",16,c.ink,true);micLabel.setGravity(Gravity.CENTER);micLabel.setPadding(0,dp(wide?6:12),0,0);micLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     speak.addView(micLabel);
-    cancel=button("Cancel recording",2,()->{startService(new Intent(this,RecordingService.class).setAction(RecordingService.CANCEL));recording=working=false;updateMic();});
-    cancel.setGravity(Gravity.CENTER);cancel.setTextColor(c.tally);
-    speak.addView(cancel,new LinearLayout.LayoutParams(-2,-2));
     content=right;add(speak,wide?0:20,wide?0:12);content=page;
     updateMic();
     if(offer(this)!=null||Data.prefs(this).getInt(Updater.SESSION,-1)>=0){updateCard=true;card(()->{
@@ -314,6 +325,12 @@ public final class MainActivity extends Activity {
     if(recording)startService(intent);else startForegroundService(intent);
     working=recording;recording=!recording;updateMic();say("");
   }
+  void cancelRecording(){startService(new Intent(this,RecordingService.class).setAction(RecordingService.CANCEL));recording=working=false;updateMic();}
+  Button control(int glyph,String description,int fill,int ink,Runnable action){
+    Button b=new Button(this);b.setStateListAnimator(null);b.setText("");
+    GradientDrawable round=new GradientDrawable();round.setShape(GradientDrawable.OVAL);round.setColor(fill);round.setStroke(dp(2),c.ink);
+    b.setBackground(touch(round));b.setForeground(new InsetDrawable(icon(glyph,ink),dp(12)));b.setContentDescription(description);b.setOnClickListener(v->action.run());return b;
+  }
   void updateMic(){
     if(mic==null)return;
     int fill=recording?c.tallyFill:working?c.ink:c.kernel,edge=recording?c.tallyFill:working?c.ink:c.kernelEdge;
@@ -323,8 +340,9 @@ public final class MainActivity extends Activity {
     mic.setForeground(new InsetDrawable(glyph,dp(wide?22:32)));
     mic.setText("");
     mic.setContentDescription(recording?"Stop dictation":working?"Transcribing":"Speak");
-    micLabel.setText(recording?"Listening… tap to stop":working?"Transcribing…":"Tap to speak");
-    cancel.setVisibility(recording||working?View.VISIBLE:View.INVISIBLE);
+    micLabel.setText(recording?(held?"Listening… release to finish":"Listening… tap ✓ to finish"):working?"Transcribing…":"Tap or hold to speak");
+    cancel.setVisibility(recording&&!held||working?View.VISIBLE:View.INVISIBLE);
+    done.setVisibility(recording&&!held?View.VISIBLE:View.INVISIBLE);
   }
 
   // ---------- Settings ----------
@@ -578,7 +596,7 @@ public final class MainActivity extends Activity {
   static String updateLine="";static boolean updateBusy,updateChecking;static long updateDone=-1,updateSize;
   static final java.util.concurrent.atomic.AtomicBoolean updateCancel=new java.util.concurrent.atomic.AtomicBoolean();
   TextView updateState,updateHead;Button updateGo,updateStop;boolean updateCard;
-  /** "Updated to" notice: shown again after any page rebuild until the activity pauses. */
+  /** "Updated to" notice: shown again after any page rebuild until another message replaces it or the activity pauses. */
   String updateNotice;
   String versionName(){try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception e){return "";}}
   static Update.Offer offer(Context c){SharedPreferences p=Data.prefs(c);try{return new Update.Release(p.getString("update.tag",null),p.getLong("update.size",0),p.getString("update.sha256",null)).offer();}catch(Exception e){return null;}}
@@ -675,6 +693,6 @@ public final class MainActivity extends Activity {
   void background(Work work){say("Connecting to your relay…");new Thread(()->{try{String result=work.run();runOnUiThread(()->say(result));}catch(Exception e){runOnUiThread(()->say(e.getMessage()));}}).start();}
   void retry(){background(()->{File file=new File(getFilesDir(),"pending-recording.f32");byte[] bytes=new byte[(int)file.length()];try(DataInputStream input=new DataInputStream(new FileInputStream(file))){input.readFully(bytes);}JSONObject value=Relay.request(this,"/v1/dictate",bytes,"application/octet-stream");Data.append(this,"history",new JSONObject().put("text",value.optString("text")).put("at",System.currentTimeMillis()));file.delete();return "Recording recovered. Open History to copy words.";});}
   void saveDraft(){if(draft!=null)Data.prefs(this).edit().putString("draft",draft.getText().toString()).commit();}
-  @Override protected void onPause(){if(handedOff){super.onPause();return;}if(resumed==this)resumed=null;updateNotice=null;saveDraft();MicTest.cancel();micSample=null;if(micState!=null)micView("idle","");super.onPause();}
+  @Override protected void onPause(){if(handedOff){super.onPause();return;}if(resumed==this)resumed=null;if(updateNotice!=null)say(null);saveDraft();MicTest.cancel();micSample=null;if(micState!=null)micView("idle","");super.onPause();}
   @Override protected void onDestroy(){if(handedOff){super.onDestroy();return;}SConnectApp.onChange(this,null);MicTest.cancel();unregisterReceiver(receiver);if(pairDialog!=null)pairDialog.dismiss();Data.endPairSession(pairSession);super.onDestroy();}
 }

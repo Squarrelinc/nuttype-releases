@@ -38,6 +38,8 @@ Features:
 
 Speaker names are editable. Optional local Sortformer detects up to four speakers after meeting capture. Original transcript can be restored. Speaker attribution needs ASR word timestamps, such as Parakeet, and supports recordings up to 60 minutes. Verify labels against audio; overlap and noisy rooms need further real-world checks. First build supports local ICS only; OAuth calendar connections and associated reminder/call-detection automation are deferred. Enterprise SSO/admin and mobile on-device models are not implemented. Phone clients use your private relay; they need access to that host.
 
+**Updates.** The released Windows portable exe and Linux AppImage check the public repo `Squarrelinc/nuttype-releases` 15 seconds after start and every 12 hours, or when you press Settings → Updates → Check for updates. Download update fetches the new file from GitHub into the folder that holds NutType and checks its size and SHA-256 against the release. NutType keeps working; it never restarts by itself. Restart to update checks once more that the download is still the latest release, then quits. A small helper waits until NutType and its launcher have exited, replaces the old file in one step under the same name (shortcuts and Start at sign-in keep working) and starts it. If the new file cannot take the old one's place, the old one stays and starts again. Your data stays. Restart refuses while you record or work. Updating needs write access to that folder, and on Windows it needs PowerShell; where either is missing or blocked by policy, download the new version from GitHub. The Windows exe is not code-signed, so the check is the same as a manual download from GitHub. The updater trusts the folder that holds NutType, as the exe itself does: anyone who can write there can change NutType either way. Development runs (`npm start`) never update themselves. The first build with the updater is a manual download.
+
 ### Cloud cleanup (optional)
 
 Cleanup is local by default. If Codex CLI 0.172.0 is installed and signed in with a personal ChatGPT plan (Free, Go, Plus, Pro), Style → Cloud cleanup offers **Use Codex CLI (Luna, low)**. After you confirm a dialog and a short test run passes, each desktop dictation's text goes to OpenAI through your own Codex sign-in, and the cleaned text comes back. Audio never leaves your machine, and neither does text from other apps: nearby text only shapes formatting locally. Phone dictation, spoken edits, transforms and meeting features stay local. Turn it off on the same card. The consent lives in its own file in the data folder, so exports and Restore backup never carry it.
@@ -74,7 +76,7 @@ powershell -NoProfile -File mobile/android/build.ps1
 
 Build needs JDK, Android SDK platform `android-36`, and build tools `36.0.0`. Script creates development APK at `mobile/android/build/nuttype-debug.apk`. Debug signing key stays in ignored build directory. APK is not a production release.
 
-Open app, grant microphone permission, and configure private relay URL/device token. Keep your existing keyboard. In Settings allow floating bubble, enable NutType text insertion, then show voice bubble. Bubble appears over eligible text fields while keyboard is visible. Tap to start/stop, or hold while speaking and release to submit. Drag to move it. Password, numeric and banking fields are excluded. Changed targets retain words in History and offer clipboard paste. NutType keyboard remains optional.
+Open app, grant microphone permission, and configure private relay URL/device token. Keep your existing keyboard. In Settings allow floating bubble, enable NutType text insertion, then show voice bubble. Bubble appears over eligible text fields while keyboard is visible. Tap to start, then tap ✓ to finish or ✕ to cancel; or hold while speaking and release to finish. The in-app mic works the same way. Drag to move it. Password, numeric and banking fields are excluded. Changed targets retain words in History and offer clipboard paste. NutType keyboard remains optional.
 
 **Updates.** Release builds check the public repo `Squarrelinc/nuttype-releases` at most every 12 hours, or when you tap Settings → App version → Check for updates. A newer release shows "Update available" on Home. Tap Update: NutType downloads the APK from GitHub, checks its size and SHA-256 against the release, checks once more that it is still the latest release, and hands it to Android. Confirm in Android's install screen. The first time, Android asks you to allow NutType to install apps. Your data stays. Android refuses an APK signed with another key. The first install of a build with the updater is manual; download the APK from the latest release. Debug and QA builds never update themselves.
 
@@ -168,7 +170,7 @@ Android: Settings → Other ways to connect → Cloud relay. Paste the pairing c
 
 iPhone (source, unbuilt): Settings → Cloud relay works like Android. Sign-in runs in an iOS authentication session, so only NutType receives the `com.squarrel.nuttype://auth` return; the record is kept in the Keychain (this device only).
 
-Relay changes go only through `ops/relay/deploy.sh` (see `SHIP.md`): no dashboard edits. Sign-in is Google, limited to the accounts in the Worker's `ALLOWED_SUBS`; session tokens last 90 days. When the relay is down, a device falls back to its saved Tailscale address only if that is an `https://*.ts.net` URL, and only before any sealed byte of the request was sent.
+Relay changes go only through the maintainers' deploy script: no dashboard edits. Sign-in is Google, limited to the accounts in the Worker's `ALLOWED_SUBS`; session tokens last 90 days. When the relay is down, a device falls back to its saved Tailscale address only if that is an `https://*.ts.net` URL, and only before any sealed byte of the request was sent.
 
 ## Verification
 
@@ -187,8 +189,6 @@ git diff --check
 ```
 
 Speech test generates synthetic speech with platform speech synthesizer and converts it with installed FFmpeg. Voice test uses Chromium fake audio input, never personal microphone. Real local language-model test needs `NUTTYPE_LLM_URL` and `NUTTYPE_LLM_MODEL` environment variables; run `node test/local-llm.mjs`. Share tests need the `openssl` command (Git for Windows ships one). The real Share proof needs Tailscale with HTTPS certificates and another tailnet machine over SSH: `NUTTYPE_REAL_TAILSCALE=1 NUTTYPE_REAL_PEER=<ssh host> node test/share-real.mjs`. The Windows portable sign-in check runs after `npx electron-builder --win portable`: `node test/share-packaged.mjs`.
-
-Release and merge rules live in [`SHIP.md`](SHIP.md).
 
 ## Third-party notices
 

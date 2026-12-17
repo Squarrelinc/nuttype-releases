@@ -1,0 +1,187 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { Updater, parseRelease, fetchLatest, download, cleanup, code, allowedUrl, relaunchCommand, LATEST, REPO } from '../src/core/update.mjs';
+
+const BYTES = Buffer.from('new nuttype build '.repeat(5000));
+const SHA = createHash('sha256').update(BYTES).digest('hex');
+const NAME = { win32: v => `NutType-${v}-windows-x64-portable.exe`, linux: v => `NutType-${v}-linux-x86_64.AppImage` };
+const url = (tag, platform = 'linux') => `https://github.com/${REPO}/releases/download/${tag}/${NAME[platform](tag.slice(1))}`;
+const asset = (tag, platform = 'linux', extra = {}) => ({ name: NAME[platform](tag.slice(1)), size: BYTES.length, digest: `sha256:${SHA}`, state: 'uploaded', browser_download_url: url(tag, platform), ...extra });
+const release = (tag = 'v0.1.60', extra = {}, assets = [asset(tag), asset(tag, 'win32')]) => ({ tag_name: tag, draft: false, prerelease: false, assets, ...extra });
+const json = body => new Response(JSON.stringify(body), { status: 200 });
+const ok = (body = BYTES) => new Response(body, { status: 200, headers: { 'content-length': String(body.length) } });
+const redirect = location => new Response(null, { status: 302, headers: { location } });
+function fetcher(routes) { const calls = []; const fn = async (u, options) => { calls.push(u); const route = routes[u]; if (!route) throw new Error(`unexpected ${u}`); return route(options); }; fn.calls = calls; return fn; }
+function temp(t) { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nuttype-update-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; }
+// Polls until file exists; fails after ms instead of hanging when the helper never starts anything.
+async function waitFor(file, ms) { const end = Date.now() + ms; while (!fs.existsSync(file)) { assert.ok(Date.now() < end, `${path.basename(file)} never appeared`); await new Promise(resolve => setTimeout(resolve, 100)); } }
+const parts = dir => fs.readdirSync(dir).filter(name => name.endsWith('.part'));
+
+test('code reads release versions only', () => {
+  assert.equal(code('0.1.60'), 60);
+  for (const bad of ['0.1.0', '0.1', '01.1.5', '0.1.5-beta', '', 'v0.1.5', '0.1.99999999999']) assert.equal(code(bad), 0, bad);
+});
+
+test('parseRelease accepts one published release with the platform file', () => {
+  const r = parseRelease(release(), 'linux');
+  assert.deepEqual(r, { tag: 'v0.1.60', version: '0.1.60', code: 60, name: NAME.linux('0.1.60'), size: BYTES.length, sha256: SHA, url: url('v0.1.60') });
+  assert.equal(parseRelease(release(), 'win32').url, url('v0.1.60', 'win32'));
+});
+
+test('parseRelease refuses anything else', () => {
+  const cases = [
+    [release('v0.1.60', { draft: true }), /published/], [release('v0.1.60', { prerelease: true }), /published/],
+    [release('x0.1.60'), /tag/], [release('v0.1.0'), /tag/], [release('v0.1.60', {}, []), /no file/],
+    [release('v0.1.60', {}, [asset('v0.1.60'), asset('v0.1.60')]), /two files/],
+    [release('v0.1.60', {}, [asset('v0.1.60', 'linux', { digest: 'sha1:abc' })]), /digest/],
+    [release('v0.1.60', {}, [asset('v0.1.60', 'linux', { size: 0 })]), /size/],
+    [release('v0.1.60', {}, [asset('v0.1.60', 'linux', { state: 'starter' })]), /state/],
+    [release('v0.1.60', {}, [asset('v0.1.60', 'linux', { browser_download_url: 'https://evil.test/x' })]), /URL/],
+  ];
+  for (const [body, error] of cases) assert.throws(() => parseRelease(body, 'linux'), error);
+  assert.throws(() => parseRelease(release(), 'darwin'), /assets/);
+});
+
+test('allowedUrl keeps downloads on GitHub over HTTPS', () => {
+  assert.ok(allowedUrl('https://release-assets.githubusercontent.com/x'));
+  for (const bad of ['http://github.com/x', 'https://github.com:8443/x', 'https://u:p@github.com/x', 'https://github.com.evil.test/x', 'https://evil.test/x']) assert.throws(() => allowedUrl(bad), /unexpected address/, bad);
+});
+
+test('fetchLatest: 404 is no release, other errors throw', async () => {
+  assert.equal(await fetchLatest(fetcher({ [LATEST]: () => new Response('', { status: 404 }) }), 'linux'), null);
+  await assert.rejects(fetchLatest(fetcher({ [LATEST]: () => new Response('', { status: 500 }) }), 'linux'), /500/);
+  await assert.rejects(fetchLatest(fetcher({ [LATEST]: () => new Response('{', { status: 200 }) }), 'linux'), /JSON/);
+  const f = fetcher({ [LATEST]: options => { assert.equal(options.headers['Cache-Control'], 'no-cache'); return json(release()); } });
+  assert.equal((await fetchLatest(f, 'linux')).version, '0.1.60');
+});
+
+test('download follows GitHub redirects and keeps only a verified file', async t => {
+  const dir = temp(t), r = parseRelease(release(), 'linux'), cdn = 'https://release-assets.githubusercontent.com/file';
+  const seen = [];
+  const staged = await download(fetcher({ [r.url]: () => redirect(cdn), [cdn]: options => { assert.equal(options.redirect, 'manual'); return ok(); } }), r, dir, { onProgress: bytes => seen.push(bytes) });
+  assert.deepEqual(fs.readFileSync(staged), BYTES);
+  assert.equal(seen.at(-1), BYTES.length);
+});
+
+test('download refuses a damaged, short, long or off-GitHub file and leaves nothing behind', async t => {
+  const dir = temp(t), r = parseRelease(release(), 'linux');
+  const damaged = Buffer.from(BYTES); damaged[10] ^= 1;
+  await assert.rejects(download(fetcher({ [r.url]: () => ok(damaged) }), r, dir), /damaged/);
+  await assert.rejects(download(fetcher({ [r.url]: () => new Response(BYTES.subarray(1)) }), r, dir), /stopped early/);
+  await assert.rejects(download(fetcher({ [r.url]: () => new Response(Buffer.concat([BYTES, BYTES])) }), r, dir), /larger/);
+  await assert.rejects(download(fetcher({ [r.url]: () => ok(BYTES.subarray(1)) }), r, dir), /wrong size/);
+  await assert.rejects(download(fetcher({ [r.url]: () => redirect('https://evil.test/x') }), r, dir), /unexpected address/);
+  assert.deepEqual(parts(dir), []);
+});
+
+test('cleanup removes only staging files', t => {
+  const dir = temp(t), target = path.join(dir, 'NutType.exe');
+  for (const name of ['NutType.exe', '.nuttype-update-0123456789ab.part', 'keep.part', '.nuttype-update-x.part']) fs.writeFileSync(path.join(dir, name), 'x');
+  cleanup(target);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['.nuttype-update-x.part', 'NutType.exe', 'keep.part']);
+});
+
+function updater(t, routes, extra = {}) {
+  const dir = temp(t), target = path.join(dir, 'NutType.AppImage'); fs.writeFileSync(target, 'old');
+  const u = new Updater({ platform: 'linux', target, version: '0.1.50', fetcher: fetcher(routes), ...extra });
+  return { u, dir, target };
+}
+
+test('Updater is off without a released target', async () => {
+  for (const options of [{ target: undefined, version: '0.1.50' }, { target: '/x', version: '0.1.0' }, { target: '/x', version: '0.1.50', platform: 'darwin' }]) {
+    const u = new Updater({ platform: 'linux', ...options });
+    assert.equal(u.enabled, false); await assert.rejects(u.check(), /off/);
+  }
+});
+
+test('Updater downloads only a newer release, keeps it until restart, and confirms it is still the latest', async t => {
+  const r = parseRelease(release(), 'linux');
+  const { u, target } = updater(t, { [LATEST]: () => json(release()), [r.url]: () => ok() });
+  assert.equal((await u.check()).latest.version, '0.1.60');
+  await u.download();
+  assert.equal(u.state().ready, true);
+  const staged = await u.confirm();
+  assert.deepEqual(fs.readFileSync(staged), BYTES); assert.equal(path.dirname(staged), path.dirname(target));
+  assert.equal(fs.readFileSync(target, 'utf8'), 'old', 'the helper swaps after quit, not the updater');
+  if (process.platform !== 'win32') assert.equal(fs.statSync(staged).mode & 0o777, 0o755);
+  // The downloaded file belongs to the restart from here: no second download, and a check neither runs nor cleans up.
+  await assert.rejects(u.download(), /already/);
+  await u.check(); assert.ok(fs.existsSync(staged));
+  assert.deepEqual(u.fetcher.calls, [LATEST, r.url, LATEST]);
+  const same = updater(t, { [LATEST]: () => json(release('v0.1.50')) });
+  assert.equal((await same.u.check()).latest, null);
+  await assert.rejects(same.u.download(), /No update/);
+  await assert.rejects(same.u.confirm(), /No downloaded update/);
+});
+
+test('confirm drops a withdrawn or replaced download and keeps it when GitHub is unreachable', async t => {
+  const r = parseRelease(release(), 'linux');
+  let latest = () => json(release());
+  const { u, dir, target } = updater(t, { [LATEST]: () => latest(), [r.url]: () => ok() });
+  await u.check(); await u.download();
+  latest = () => { throw new Error('offline'); };
+  await assert.rejects(u.confirm(), /Can't reach GitHub/); assert.equal(u.state().ready, true);
+  latest = () => json(release('v0.1.61'));
+  await assert.rejects(u.confirm(), /withdrawn or replaced/);
+  assert.equal(u.state().ready, false); assert.equal(u.state().latest.version, '0.1.61');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'old'); assert.deepEqual(parts(dir), []);
+  let gone = false;
+  const withdrawn = updater(t, { [LATEST]: () => gone ? new Response('', { status: 404 }) : json(release()), [r.url]: () => ok() });
+  await withdrawn.u.check(); await withdrawn.u.download(); gone = true;
+  await assert.rejects(withdrawn.u.confirm(), /withdrawn/); assert.equal(withdrawn.u.state().latest, null); assert.deepEqual(parts(withdrawn.dir), []);
+});
+
+test('relaunch helper outlives NutType, waits for every old process, swaps in the new file, then starts it', { timeout: 60_000 }, async t => {
+  const dir = temp(t), marker = path.join(dir, 'started');
+  // Spaces and a quote in the path: it must travel as data, never as script text.
+  const target = process.platform === 'win32' ? path.join(dir, "next app's.cmd") : path.join(dir, "next app's");
+  const staged = path.join(dir, '.nuttype-update-0123456789ab.part');
+  fs.writeFileSync(target, 'old version');
+  fs.writeFileSync(staged, process.platform === 'win32' ? `@echo started> "${marker}"\r\n` : `#!/bin/sh\necho started > "${marker}"\n`, { mode: 0o755 });
+  const exits = [];
+  // The launcher (outlives NutType) and NutType itself, which starts the helper and exits at once, as main.mjs does.
+  const launcher = spawn(process.execPath, ['-e', 'setTimeout(()=>{},2500)'], { stdio: 'ignore' }); launcher.on('exit', () => exits.push(Date.now()));
+  const app = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { spawn } from 'node:child_process';
+    import { relaunchCommand } from ${JSON.stringify(new URL('../src/core/update.mjs', import.meta.url).href)};
+    const next = relaunchCommand(process.platform, [process.pid, ${launcher.pid}], ${JSON.stringify(staged)}, ${JSON.stringify(target)});
+    spawn(next.command, next.args, next.options).unref();`], { stdio: 'inherit' });
+  app.on('exit', () => exits.push(Date.now()));
+  await waitFor(marker, 30_000);
+  assert.equal(exits.length, 2);
+  assert.ok(fs.statSync(marker).mtimeMs >= Math.max(...exits) - 50, 'target started before every old process exited');
+  assert.equal(fs.existsSync(staged), false); assert.match(fs.readFileSync(target, 'utf8'), /started/);
+});
+
+// Reviewers' case: a scanner or sync client holds the new file past every retry. Move-Item -Force would have deleted
+// the old exe first; the atomic replace must leave the old one in place and start it, and the new file stays for cleanup.
+test('Windows helper keeps and restarts the old exe when the new file stays locked', { skip: process.platform !== 'win32', timeout: 60_000 }, async t => {
+  const dir = temp(t), marker = path.join(dir, 'started'), target = path.join(dir, 'NutType app.cmd'), staged = path.join(dir, '.nuttype-update-0123456789ab.part');
+  fs.writeFileSync(target, `@echo old> "${marker}"\r\n`); fs.writeFileSync(staged, `@echo new> "${marker}"\r\n`);
+  // FileShare.Read: others may read but not rename or delete, as a virus scanner opens it.
+  const holder = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '$f = [IO.File]::Open($env:HOLD, "Open", "Read", "Read"); "held"; Start-Sleep -Seconds 14; $f.Close()'], { env: { ...process.env, HOLD: staged }, stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise(resolve => holder.stdout.once('data', resolve));
+  const next = relaunchCommand('win32', [process.pid + 999999], staged, target);
+  spawn(next.command, next.args, next.options).unref();
+  await waitFor(marker, 40_000);
+  assert.match(fs.readFileSync(marker, 'utf8'), /old/);
+  assert.match(fs.readFileSync(target, 'utf8'), /echo old/); assert.ok(fs.existsSync(staged));
+  await new Promise(resolve => holder.once('exit', resolve));
+});
+
+// Restart reserves everything before its one await on GitHub: work that started during that wait would finish only to
+// be cut off by the quit (round-3 review). The order lives in main.mjs, which needs Electron, so check the source.
+test('main: Restart to update blocks new work before it waits for GitHub', () => {
+  const main = fs.readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
+  const body = main.slice(main.indexOf("case 'update-restart':"), main.indexOf("case 'test-shortcut':"));
+  const at = text => { const i = body.indexOf(text); assert.ok(i >= 0, text); return i; };
+  assert.ok(at('service.claim()') < at('updateQuitting=true;') && at('updateQuitting=true;') < at('await updater.confirm()'));
+  assert.match(body, /catch\(error\)\{updateQuitting=false;service\.release\(\);throw error;\}/);
+  // Work with no status phase is refused at the IPC door while the restart runs (round-4 review).
+  assert.match(main, /if\(updateQuitting&&\(AI_WORK\.has\(action\)\|\|action==='meeting-create'\|\|action==='model-download'\)\)throw/);
+});

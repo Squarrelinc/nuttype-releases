@@ -28,6 +28,7 @@ import {
 import {
   cloudflaredArgs,
   cloudflaredEnv,
+  groupKill,
   probeConnector,
   superviseTunnel,
   writeCloudflaredConfig,
@@ -72,7 +73,24 @@ async function fixture(t, control) {
     children.push(child);
     return child;
   };
-  t.after(() => children.forEach((c) => c.kill("SIGKILL")));
+  // Kill each child's whole group: a surviving helper could hold a pipe and keep the test runner alive.
+  // A failed kill still lets the others run. The first unexpected error fails the test from a hook
+  // added now, which runs after the test's own stop hooks: a throw here would skip them.
+  t.after(() => {
+    const errors = [];
+    for (const c of children) {
+      if (c.pid === undefined) continue; // spawn failed: no process to kill
+      try {
+        groupKill(c, "SIGKILL");
+      } catch (e) {
+        if (e.code !== "ESRCH") errors.push(e); // ESRCH: group already gone
+      }
+    }
+    if (errors.length)
+      t.after(() => {
+        throw errors[0];
+      });
+  });
   return {
     dir,
     state,
@@ -259,12 +277,17 @@ test("replace with same runtime keeps healthy child, backoff kept", async (t) =>
 test("replace with same runtime while child unregistered restarts child with backoff", async (t) => {
   const f = await fixture(t, { tok: {} });
   const sup = supervise(f, "tok");
-  t.after(() => sup.stop());
+  // Bounded in real time: a leaked pipe would hold agentGone and stop() forever (its reap timer runs on fake time).
+  t.after(() => sup.stop(), { timeout: 10_000 });
   await until(() => f.spawns().length === 1);
   void sup.replace(runtime("tok"));
   await until(() => !alive(f.children[0]));
   assert.equal(alive(f.children[0]), false);
   assert.equal(f.spawns().length, 1);
+  // replace() waits for child one's pipes to close; any timer it queues after that is armed before time moves.
+  let gone = false;
+  f.children[0].agentGone.then(() => (gone = true));
+  await until(() => gone);
   await until(() => f.clock.pending().includes(1000));
   assert.deepEqual(
     // poll, replace() wait, and the 2 s pipe reap timer, set only when exit lands before the
@@ -275,6 +298,14 @@ test("replace with same runtime while child unregistered restarts child with bac
   await f.clock.advance(1000);
   await until(() => f.spawns().length === 2);
   assert.equal(sup.status().backoff, 2000);
+  // The filter above skips 2 s timers. A stray 2 s restart from the replace would fire at t=2 s;
+  // the next real restart, after child two exits at t=1 s, is due at t=3 s.
+  f.children[1].kill("SIGKILL");
+  await f.children[1].agentExited;
+  await f.clock.advance(1000);
+  assert.equal(f.children.length, 2); // spawn calls are recorded synchronously, so no wait is needed
+  await f.clock.advance(1000);
+  await until(() => f.spawns().length === 3);
 });
 
 test("replace with new runtime restarts on new token; registered only after new child registers", async (t) => {
