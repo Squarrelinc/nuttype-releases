@@ -381,7 +381,11 @@ test('renderer can reach every action main handles: preload allowlist matches in
   const preload = fs.readFileSync(new URL('../src/preload.cjs', import.meta.url), 'utf8');
   const start = main.indexOf('async function invoke(');
   const body = main.slice(start, main.indexOf('\n}\n', start));
-  const allowed = new Set([...preload.matchAll(/'([a-z-]+)'/g)].map(m => m[1]));
-  const missing = [...body.matchAll(/case '([a-z-]+)'/g)].map(m => m[1]).filter(a => !allowed.has(a));
-  assert.deepEqual(missing, []);
+  // Only the action lists count: an event name such as 'status' must not admit an action.
+  const lists = preload.slice(preload.indexOf('const actions='), preload.indexOf('const events='));
+  const allowed = new Set([...lists.matchAll(/'([a-z-]+)'/g)].map(m => m[1]));
+  const handled = new Set([...body.matchAll(/case '([a-z-]+)'/g)].map(m => m[1]));
+  assert.ok(allowed.size > 50 && handled.size > 50, 'both lists parsed');
+  assert.deepEqual([...handled].filter(a => !allowed.has(a)), [], 'handled but blocked by preload');
+  assert.deepEqual([...allowed].filter(a => !handled.has(a)), [], 'allowed but not handled by main');
 });

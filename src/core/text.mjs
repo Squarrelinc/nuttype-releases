@@ -10,9 +10,14 @@ export function categoryFor(context = {}) {
   return 'other';
 }
 
+// Banking, payment and password apps: same names as the Android bubble list (NutTypeAccessibility.BLOCKED), written to match
+// window titles, process names and Android package names from the phone relay. Short names match only a whole word (chase, not purchase).
+// A match turns dictation off in that window, so plain "bank" and "wallet" stay out: document titles use them too.
+const SENSITIVE_APPS = /banking|bank ?of|citibank|password|bitwarden|keepass|lastpass|dashlane|proton ?pass|proton\.android\.pass|paypal|venmo|cash ?app|squareup\.cash|zelle|wells ?fargo|capital ?one|american ?express|alipay|samsung ?pass|samsung\.android\.spay|phonepe|coinbase|metamask|\b(?:chase|citi|bofa|revolut|keeper|enpass|paytm)\b/;
+
 export function isSensitive(context = {}, settings = {}) {
   const name = `${context.app ?? ''} ${context.title ?? ''} ${context.url ?? ''}`.toLowerCase();
-  return !!context.password || !!context.sensitive || !!context.numeric || /password|1password|bitwarden|keepass|banking|bank of|chase bank|wells fargo/.test(name) || (settings.excludedApps ?? []).some(app => name.includes(app.toLowerCase()));
+  return !!context.password || !!context.sensitive || !!context.numeric || SENSITIVE_APPS.test(name) || (settings.excludedApps ?? []).some(app => name.includes(app.toLowerCase()));
 }
 
 export function applyVocabulary(text, dictionary = [], snippets = []) {

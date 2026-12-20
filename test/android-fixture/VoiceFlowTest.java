@@ -30,7 +30,7 @@ public final class VoiceFlowTest extends Instrumentation {
   void touch(int action,long down,float x,float y){MotionEvent event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,y,0);event.setSource(InputDevice.SOURCE_TOUCHSCREEN);try{if(!automation.injectInputEvent(event,true))throw new IllegalStateException("Native test touch injection failed.");}finally{event.recycle();}}
   void click(AccessibilityNodeInfo node) throws Exception {Rect bounds=new Rect();node.getBoundsInScreen(bounds);long down=SystemClock.uptimeMillis();touch(MotionEvent.ACTION_DOWN,down,bounds.centerX(),bounds.centerY());Thread.sleep(80);touch(MotionEvent.ACTION_UP,down,bounds.centerX(),bounds.centerY());node.recycle();}
   String value(Activity activity,int id){AtomicReference<String> result=new AtomicReference<>();runOnMainSync(()->result.set(((EditText)activity.findViewById(id)).getText().toString()));return result.get();}
-  void focus(Activity activity,int id){runOnMainSync(()->{EditText field=activity.findViewById(id);field.requestFocus();((InputMethodManager)activity.getSystemService(Context.INPUT_METHOD_SERVICE)).showSoftInput(field,InputMethodManager.SHOW_IMPLICIT);});}
+  void focus(Activity activity,int id){runOnMainSync(()->{View field=activity.findViewById(id);field.requestFocus();((InputMethodManager)activity.getSystemService(Context.INPUT_METHOD_SERVICE)).showSoftInput(field,InputMethodManager.SHOW_IMPLICIT);});}
   void playFixture() throws Exception {
     AudioManager audio=(AudioManager)getTargetContext().getSystemService(Context.AUDIO_SERVICE);int volume=audio.getStreamVolume(AudioManager.STREAM_MUSIC);MediaPlayer player=new MediaPlayer();
     try(android.content.res.AssetFileDescriptor file=getTargetContext().getAssets().openFd("speech.wav")){
@@ -59,7 +59,8 @@ public final class VoiceFlowTest extends Instrumentation {
       if(mode.equals("tap")&&!text.startsWith("Existing draft. "))throw new Exception("Insertion changed existing draft or omitted spacing.");
       focus(activity,1003);Thread.sleep(800);AccessibilityNodeInfo password=bubble("NutType voice bubble");if(password!=null){password.recycle();throw new Exception("Bubble visible in password field.");}
       focus(activity,1004);Thread.sleep(800);AccessibilityNodeInfo numeric=bubble("NutType voice bubble");if(numeric!=null){numeric.recycle();throw new Exception("Bubble visible in numeric field.");}
-      result.putString("stream","NUTTYPE_VOICE_PASS mode="+mode+" capture, local ASR, safe insertion and exclusions\n");finish(Activity.RESULT_OK,result);
+      focus(activity,1005);waitBubble("NutType voice bubble",5000).recycle(); // Field hidden from accessibility still gets bubble; words go to clipboard.
+      result.putString("stream","NUTTYPE_VOICE_PASS mode="+mode+" capture, local ASR, safe insertion, exclusions and hidden field\n");finish(Activity.RESULT_OK,result);
     }catch(Throwable error){
       if(down!=0)try{touch(MotionEvent.ACTION_CANCEL,down,heldBounds.centerX(),heldBounds.centerY());}catch(Throwable ignored){}
       try{AccessibilityNodeInfo stop=bubble("Stop NutType dictation");if(stop!=null)click(stop);}catch(Throwable ignored){}

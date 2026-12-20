@@ -82,8 +82,10 @@ public final class BubbleService extends Service {
   }
   void refresh(){if(bubble==null)return;NutTypeAccessibility accessibility=NutTypeAccessibility.instance;boolean visible=active||processing||!copied.isEmpty()||accessibility!=null&&accessibility.eligible();bubble.setVisibility(visible?View.VISIBLE:View.GONE);}
   private void startRecording(){
-    NutTypeAccessibility accessibility=NutTypeAccessibility.instance;validTarget=accessibility!=null&&accessibility.capture();
-    if(!validTarget){Toast.makeText(this,"Open a normal text field with your keyboard visible first.",Toast.LENGTH_LONG).show();return;}
+    NutTypeAccessibility accessibility=NutTypeAccessibility.instance;
+    if(accessibility==null||!accessibility.capture()){Toast.makeText(this,"Open a text field with your keyboard visible first.",Toast.LENGTH_LONG).show();return;}
+    // A field NutType cannot write into still records; the result then goes to the clipboard.
+    validTarget=accessibility.canInsert();
     try{startForegroundService(new Intent(this,RecordingService.class).setAction(RecordingService.START).putExtra("origin","bubble").putExtra("contextApp",accessibility.targetPackage()));active=true;look(1);bubble.setContentDescription("Stop NutType dictation");}
     catch(Exception error){active=false;Toast.makeText(this,"Open NutType and allow microphone access. "+error.getMessage(),Toast.LENGTH_LONG).show();}
   }

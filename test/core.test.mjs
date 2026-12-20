@@ -45,6 +45,11 @@ test('cleanup preserves meaning-bearing words; style and context stay separate',
   assert.equal(styleText('bonjour','formal','fr'),'bonjour');assert.equal(fitContext('And then','Hello',''), ' and then');
   assert.equal(categoryFor({title:'Gmail - inbox'}),'email');assert.equal(isSensitive({password:true}),true);
   assert.equal(isSensitive({title:'Any app'},{excludedApps:['any']}),true);
+  for(const app of [{app:'1Password'},{app:'KeePassXC'},{title:'Chase Online - Google Chrome'},{title:'Bank of America'},{url:'bankofamerica.com'},{title:'Citibank Online'},{title:'Online Banking'},{title:'Proton Pass'},{title:'Cash App'},
+    {title:'Wells Fargo'},{title:'Citi.com'},{app:'Revolut'},{app:'com.chase.sig.android'},{app:'com.squareup.cash'},{app:'net.one97.paytm'},{app:'com.coinbase.android'}])
+    assert.equal(isSensitive(app),true,JSON.stringify(app));
+  for(const app of [{title:'Purchase order - Excel'},{title:'City council notes'},{title:'Revolution - Spotify'},{title:'Goalkeeper drills'},{title:'Bank deposits.xlsx'},{title:'Wallet redesign - Google Docs'},{app:'com.whatsapp'},{title:'Team chat - Slack'}])
+    assert.equal(isSensitive(app),false,JSON.stringify(app));
 });
 test('dictionary/snippet collisions normalize whitespace/case and exclude own id',()=>{
   const state=defaults();state.dictionary=[{id:'one',word:'NutType'}];assert.match(collision(state,' nuttype '),/already/);assert.equal(collision(state,'NutType','one'),'');
