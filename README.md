@@ -23,12 +23,12 @@ The list is generated from the pinned `@handy-computer/models` package by `node 
 
 Set local language model's OpenAI-compatible base URL and model ID in Settings. Click Find models to verify connection. Loopback, private LAN and Tailscale endpoints are accepted; public cloud endpoints are rejected. Light cleanup works without language model. Medium/high cleanup, transforms, commands, meeting summaries and chat need configured local language model. Errors keep original words.
 
-Use push-to-talk shortcut shown in Settings. Hold to record and release to finish. Double-tap latches hands-free; toggle shortcut starts/stops hands-free directly. Escape cancels while recording. Linux global cancel uses Ctrl+Win+Escape to avoid claiming unmodified Escape across every app.
+Use push-to-talk shortcut shown in Settings. Hold to record and release to finish. Double-tap latches hands-free; toggle shortcut starts/stops hands-free directly. Escape cancels while recording; on Linux through the shortcut portal it is Ctrl+Win+Escape, to avoid claiming unmodified Escape across every app. A shortcut of modifiers only, such as Ctrl+Win, is a hold: any other key pressed with it (Ctrl+Win+E) cancels that recording, so other shortcuts keep working.
 
 Features:
 
 - Microphone picker, recording level, cancellation, five-minute dictation limit and CPU/Vulkan selection.
-- Native Windows focus/input helper; Linux shortcuts/input through desktop portals. Copy fallback when safe insertion cannot be verified.
+- Native Windows focus/input helper; Linux shortcuts read from the keyboard when allowed, else the shortcut portal; input through desktop portals. Copy fallback when safe insertion cannot be verified.
 - Dictionary/pronunciation aliases, exact voice snippets, four app-category styles and custom local transforms.
 - Searchable history, original/cleaned text, explicit correction learning, optional audio playback, retention and recoverable failed recordings.
 - Rich-text Scratchpad, five tabs, image insertion, autosave, versions/restore and text export.
@@ -55,6 +55,14 @@ Limits you accept by turning it on:
 - A newer Codex version turns cloud cleanup back into local cleanup until NutType has checked it.
 
 ### Linux integration
+
+NutType reads shortcuts straight from the keyboard (`/dev/input/event*`, read only) when your user may read those nodes. It keeps only the keys held now, never a record of typing. Shortcut changes then apply at once, and hold shortcuts such as Ctrl+Win work. To allow it, an administrator adds a udev rule, for example `/etc/udev/rules.d/70-nuttype-input.rules`:
+
+```
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
+```
+
+Log out and in again. Any program you run can then read your keyboard, as with other push-to-talk dictation apps. Without access NutType uses the shortcut portal, which binds once at start and cannot hold modifiers only.
 
 Linux shortcut portal requires valid installed application identity. Proposed per-user launcher setup:
 
@@ -141,6 +149,8 @@ Computer, once:
 Phone: Settings → Connection → Account → Sign in. The browser opens with the code filled in; approve it there. With one computer on your account, NutType pins it after checking that NutType answers there. With several, choose one under Transcribe with → Choose; a failed check keeps the computer you had. A computer that leaves your account clears only its pin. Nothing to type. Test checks the route. While ready, every phone request goes through sconnect, with no fallback to other routes. After relinking the computer, use Transcribe with → Choose. Sign out removes the tokens, the pin and the device key.
 
 The sconnect, sign-in and client addresses are built into the APK from the repository variables `SCONNECT_RELAY`, `SCONNECT_CLERK` and `SCONNECT_CLIENT` (`mobile/android/sconnect-defaults.mjs`). A build without them shows "This build has no sconnect service"; other routes work as before.
+
+Desktop (Windows and Linux) does the same after Environments → Account → Sign in. Windows also links this computer, so your other devices can reach it; Linux only signs in, so it uses your other computers but is not reachable itself (run the separate sconnect agent for that, above). On Linux, Sign in needs the system keychain (GNOME Keyring, KWallet or another Secret Service); without one it is refused before anything is saved. Settings → Transcription → Transcribe with lists your other computers; choosing one pins it after NutType there answers, and the first option clears the pin (it names the route then used: this computer, or the cloud relay or speech server when one is set). Dictation audio then goes to `/v1/transcribe` on that computer, as with a speech server: raw text back, no history there, clean-up and history here. A pinned computer comes before the cloud relay and the speech server. If it fails, this computer's model transcribes and a warning says why; the recording stays recoverable. Meeting capture always stays off sconnect. Proofs use a P-256 key kept sealed by the system keychain in NutType's `sconnect` folder; without a keychain the route is refused. Sign out removes the pin and the key.
 
 ### Cloud relay (optional)
 

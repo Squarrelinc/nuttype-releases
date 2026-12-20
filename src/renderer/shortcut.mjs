@@ -21,8 +21,18 @@ export function accelerator(held, key) {
   if (key && /^([A-Z0-9]|Space)$/.test(key) && !parts.some(name => name !== 'Shift')) return null;
   return [...parts, ...(key ? [key] : [])].join('+');
 }
-// Shortcut sets must not contain each other: the native helper fires every binding whose keys are all down.
+// One accelerator as a set of lowercase key names, aliases folded.
+export const keysOf = accelerator => new Set(accelerator.toLowerCase().split('+').map(k => ALIASES[k] ?? k));
+const MODIFIER_KEYS = new Set(MODIFIERS.map(name => name.toLowerCase()));
+// Modifiers only (Control+Super): a hold. The native helpers fire it only while exactly its keys are down,
+// and cancel it when any other key joins, so Control+Super+E still reaches its own shortcut or app.
+export const isHold = keys => [...keys].every(k => MODIFIER_KEYS.has(k));
+// Only push to talk may be a hold: other actions fire on press, so a key joining could not take them back.
+export const holdRefused = (setting, accelerator) => setting !== 'dictationShortcut' && isHold(keysOf(accelerator));
+// Shortcut sets ({setting: accelerator}) must not contain each other: the native helper fires every binding whose keys are all down.
+// Exception: the Push to talk hold inside a set that adds a non-modifier key, because that key cancels the hold.
+// Only Push to talk: an older saved hold on another action fires on press and cannot be taken back.
 export function overlapping(shortcuts) {
-  const sets = shortcuts.map(s => new Set(s.toLowerCase().split('+').map(k => ALIASES[k] ?? k)));
-  return sets.some((a, i) => sets.some((b, j) => i !== j && [...a].every(k => b.has(k))));
+  const sets = Object.entries(shortcuts).map(([setting, value]) => [setting, keysOf(value)]);
+  return sets.some(([setting, a], i) => sets.some(([, b], j) => i !== j && [...a].every(k => b.has(k)) && !(setting === 'dictationShortcut' && isHold(a) && !isHold(b))));
 }

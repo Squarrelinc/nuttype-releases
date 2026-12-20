@@ -22,8 +22,8 @@ public static class NutTypeDesktop {
   static JavaScriptSerializer json = new JavaScriptSerializer();
   static object gate = new object();
   static Dictionary<string,int[]> bindings = new Dictionary<string,int[]>();
-  static Dictionary<string,bool> quiet = new Dictionary<string,bool>(); // no HashSet: it needs System.Core, which Add-Type does not reference here
-  static Dictionary<string,bool> previous = new Dictionary<string,bool>();
+  // Per binding: 0 idle, 1 active (pressed sent), 2 blocked (keys down, nothing fires until one is released).
+  static Dictionary<string,int> state = new Dictionary<string,int>();
   static Queue<Dictionary<string,object>> commands = new Queue<Dictionary<string,object>>();
   static void Emit(object value) { lock(gate) { Console.WriteLine(json.Serialize(value));Console.Out.Flush(); } }
   static string Value(Dictionary<string,object> item,string key) { return item.ContainsKey(key) ? Convert.ToString(item[key]) : ""; }
@@ -79,6 +79,19 @@ public static class NutTypeDesktop {
     }
   }
   static bool Down(int code) { return (GetAsyncKeyState(code)&0x8000)!=0 || code==0x5b&&(GetAsyncKeyState(0x5c)&0x8000)!=0; }
+  // Win released with no other key between opens Start, which takes focus from the paste target. One unassigned key (0xE8)
+  // while Win is down stops that, as AutoHotkey's menu mask does.
+  static void Mask() { var inputs=new INPUT[]{Key(0xE8,false),Key(0xE8,true)};SendInput((uint)inputs.Length,inputs,Marshal.SizeOf(typeof(INPUT))); }
+  static bool Modifier(int code) { return code==0x10||code==0x11||code==0x12||code==0x5b; }
+  // Modifiers only (Control+Super): a hold. It fires only while exactly its keys are down; any other key ends it with "cancelled".
+  static bool Hold(int[] codes) { foreach(int code in codes)if(!Modifier(code))return false;return true; }
+  // Any key down outside the chord: another modifier, or any key from Backspace (0x08) up. Mouse buttons (below 0x08) do not count.
+  static bool Extra(int[] codes) {
+    foreach(int code in new int[]{0x10,0x11,0x12,0x5b})if(Array.IndexOf(codes,code)<0&&Down(code))return true;
+    // 0xE8 is our own mask key (Mask), never a key the user pressed.
+    for(int code=0x08;code<0xFF;code++){if(Modifier(code)||code==0x5c||code>=0xA0&&code<=0xA5||code==0xE8)continue;if((GetAsyncKeyState(code)&0x8000)!=0)return true;}
+    return false;
+  }
   static void Handle(Dictionary<string,object> message) {
     string id=Value(message,"id");
     try {
@@ -88,9 +101,11 @@ public static class NutTypeDesktop {
         var source=(Dictionary<string,object>)message["bindings"];
         var next=new Dictionary<string,int[]>();
         foreach(var item in source){string binding=Convert.ToString(item.Value);if(binding.Length==0)continue;var keys=binding.Split('+');var codes=new int[keys.Length];for(int i=0;i<keys.Length;i++)codes[i]=Code(keys[i]);next[item.Key]=codes;}
-        bindings=next;previous.Clear();quiet.Clear();
-        // Keys still held from setting the shortcut must not fire it: count them as already pressed, release silent.
-        foreach(var item in next){bool all=true;foreach(int code in item.Value)if(!Down(code)){all=false;break;}if(all){previous[item.Key]=true;quiet[item.Key]=true;}}
+        // A binding active now ends as cancelled: its release would never arrive. A refused bind threw above and changes nothing.
+        foreach(var item in state)if(item.Value==1)Emit(new{@event="cancelled",action=item.Key});
+        bindings=next;state.Clear();
+        // Keys still held from setting the shortcut must not fire it: blocked until one is released.
+        foreach(var item in next){bool all=true;foreach(int code in item.Value)if(!Down(code)){all=false;break;}if(all)state[item.Key]=2;}
         result=true;
       } else if(action=="paste") {
         var current=Context(false,Value(message,"selection")!="");
@@ -113,7 +128,17 @@ public static class NutTypeDesktop {
     var timer=new System.Windows.Forms.Timer();timer.Interval=15;
     timer.Tick+=(sender,args)=>{
       while(true){Dictionary<string,object> command=null;lock(commands){if(commands.Count>0)command=commands.Dequeue();}if(command==null)break;Handle(command);}
-      foreach(var item in bindings){bool pressed=true;foreach(int code in item.Value)if(!Down(code)){pressed=false;break;}bool old=previous.ContainsKey(item.Key)&&previous[item.Key];if(pressed!=old){previous[item.Key]=pressed;if(!pressed&&quiet.Remove(item.Key))continue;Emit(new{@event=pressed?"pressed":"released",action=item.Key});}}
+      // Ends before starts: Control+Super+D drops the Control+Super hold before the D shortcut starts.
+      var starts=new List<string>();
+      foreach(var item in bindings){
+        bool all=true;foreach(int code in item.Value)if(!Down(code)){all=false;break;}
+        int was=state.ContainsKey(item.Key)?state[item.Key]:0,now=was;
+        if(!all)now=0;else if(was==0)now=Hold(item.Value)&&Extra(item.Value)?2:1;else if(was==1&&Hold(item.Value)&&Extra(item.Value))now=2;
+        if(now==was)continue;state[item.Key]=now;
+        if(was==1)Emit(new{@event=now==2?"cancelled":"released",action=item.Key});
+        if(now==1){starts.Add(item.Key);if(Hold(item.Value)&&Array.IndexOf(item.Value,0x5b)>=0)Mask();}
+      }
+      foreach(string action in starts)Emit(new{@event="pressed",action=action});
     };
     timer.Start();Emit(new{@event="ready"});Application.Run();
   }

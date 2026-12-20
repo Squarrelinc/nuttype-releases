@@ -1,6 +1,11 @@
 import dbus from 'dbus-next';
 import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
+import { KeyMonitor } from './keyboard.mjs';
+import { keysOf, isHold } from '../renderer/shortcut.mjs';
+
+const holds=bindings=>Object.values(bindings).some(value=>value&&isHold(keysOf(value)));
+const ACCESS='NutType cannot read the keyboard, so hold shortcuts such as Control+Super do not work. Allow it with a udev rule, for example /etc/udev/rules.d/70-nuttype-input.rules containing: SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess". Then log out and in again.';
 
 export class LinuxDesktop extends EventEmitter {
   constructor(){super();this.bus=dbus.sessionBus();this.bus.on('error',error=>this.emit('warning',error.message));this.available=false;}
@@ -17,18 +22,30 @@ export class LinuxDesktop extends EventEmitter {
     catch(error){clearTimeout(timer);response.removeAllListeners('Response');await response.Close().catch(()=>{});throw error;}
   }
   async start(bindings){
-    const portal=await this.bus.getProxyObject('org.freedesktop.portal.Desktop','/org/freedesktop/portal/desktop');
-    try{await portal.getInterface('org.freedesktop.host.portal.Registry').Register('com.squarrel.nuttype',{});}catch(error){throw new Error(`Install NutType Linux launcher before enabling shortcuts: ${error.message}`);}
-    this.shortcuts=portal.getInterface('org.freedesktop.portal.GlobalShortcuts');
-    const created=await this.request(this.shortcuts,'CreateSession');this.shortcutSession=created.session_handle.value;
-    const keys=Object.entries(bindings).filter(([,value])=>value).map(([id,value])=>[id,{description:new dbus.Variant('s',`NutType ${id}`),preferred_trigger:new dbus.Variant('s',(value==='Escape'?'CTRL+LOGO+Escape':value).replaceAll('Super','LOGO').replaceAll('Control','CTRL'))}]);
-    await this.request(this.shortcuts,'BindShortcuts',[this.shortcutSession,keys,'']);
-    this.shortcuts.on('Activated',(session,id)=>{if(session===this.shortcutSession)this.emit('pressed',id);});
-    this.shortcuts.on('Deactivated',(session,id)=>{if(session===this.shortcutSession)this.emit('released',id);});
-    this.remote=portal.getInterface('org.freedesktop.portal.RemoteDesktop');
-    this.available=true;
+    // Keyboard readable: shortcuts come from it, bind live, and holds work, portal or not. Otherwise the GlobalShortcuts portal, bound once.
+    this.keys=new KeyMonitor((event,action)=>this.emit(event,action));
+    if(this.keys.start(bindings))this.liveBind=true;else{this.keys=undefined;if(holds(bindings))this.notice=ACCESS;}
+    try{
+      const portal=await this.bus.getProxyObject('org.freedesktop.portal.Desktop','/org/freedesktop/portal/desktop');
+      try{await portal.getInterface('org.freedesktop.host.portal.Registry').Register('com.squarrel.nuttype',{});}catch(error){throw new Error(`Install NutType Linux launcher before enabling shortcuts: ${error.message}`);}
+      if(!this.keys){
+        this.shortcuts=portal.getInterface('org.freedesktop.portal.GlobalShortcuts');
+        const created=await this.request(this.shortcuts,'CreateSession');this.shortcutSession=created.session_handle.value;
+        const keys=Object.entries(bindings).filter(([,value])=>value).map(([id,value])=>[id,{description:new dbus.Variant('s',`NutType ${id}`),preferred_trigger:new dbus.Variant('s',(value==='Escape'?'CTRL+LOGO+Escape':value).replaceAll('Super','LOGO').replaceAll('Control','CTRL'))}]);
+        await this.request(this.shortcuts,'BindShortcuts',[this.shortcutSession,keys,'']);
+        this.shortcuts.on('Activated',(session,id)=>{if(session===this.shortcutSession)this.emit('pressed',id);});
+        this.shortcuts.on('Deactivated',(session,id)=>{if(session===this.shortcutSession)this.emit('released',id);});
+      }
+      this.remote=portal.getInterface('org.freedesktop.portal.RemoteDesktop');
+      this.available=true;
+    }catch(error){
+      // Portal missing: keyboard shortcuts keep working; paste reports its own error when used.
+      if(!this.keys)throw error;
+      this.notice=`Desktop portal unavailable, so NutType cannot paste: ${error.message}`;
+    }
   }
   async enableInput(){
+    if(!this.remote)throw new Error('Linux input portal unavailable.');
     const created=await this.request(this.remote,'CreateSession');this.remoteSession=created.session_handle.value;
     await this.request(this.remote,'SelectDevices',[this.remoteSession],{types:new dbus.Variant('u',1)});
     const result=await this.request(this.remote,'Start',[this.remoteSession,'']);
@@ -44,8 +61,9 @@ export class LinuxDesktop extends EventEmitter {
     finally{await this.remote.NotifyKeyboardKeycode(this.remoteSession,{},29,0);}
     return true;
   }
-  async bind(){throw new Error('Restart NutType after changing Linux portal shortcuts.');}
+  async bind(bindings){if(this.keys){this.keys.bind(bindings);return true;}throw new Error(holds(bindings)?ACCESS:'Restart NutType after changing Linux portal shortcuts.');}
   async close(){
+    this.keys?.close();
     for(const session of [this.shortcutSession,this.remoteSession].filter(Boolean)){try{const obj=await this.bus.getProxyObject('org.freedesktop.portal.Desktop',session);await obj.getInterface('org.freedesktop.portal.Session').Close();}catch{}}
     this.bus.disconnect();
   }

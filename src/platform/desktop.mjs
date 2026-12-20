@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 export class WindowsDesktop extends EventEmitter {
-  constructor(){super();this.pending=new Map();this.id=0;}
+  constructor(){super();this.pending=new Map();this.id=0;this.liveBind=true;}
   async start(bindings){
     const helper=fileURLToPath(new URL('./windows.ps1',import.meta.url)).replace(/app\.asar([\\/])/,'app.asar.unpacked$1');
     this.child=spawn('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',helper],{windowsHide:true,stdio:['pipe','pipe','pipe']});

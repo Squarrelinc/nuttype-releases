@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { Store, validateSettings, validateState, boundedString } from './core/store.mjs';
-import { overlapping } from './renderer/shortcut.mjs';
+import { overlapping, holdRefused } from './renderer/shortcut.mjs';
 import { validatePriority, priorityOf, legacyMicrophone } from './core/microphones.mjs';
 import { Speech, discoverModels } from './core/speech.mjs';
 import { ModelStore } from './core/models.mjs';
@@ -14,9 +14,11 @@ import { processText } from './core/pipeline.mjs';
 import { collision, insights, isSensitive, saveNoteVersion, wordCount, spellingCorrection } from './core/text.mjs';
 import { rewrite, modelsAt, localEndpoint } from './core/llm.mjs';
 import { createDesktop } from './platform/desktop.mjs';
+import { kwinDock, DOCK_TITLE } from './platform/kwin.mjs';
 import { parseTranscript, parseCalendar, meetingEvidence, transcribeSpeakers } from './core/meeting.mjs';
 import { startRelay, createRelayServer, pairDevice, relayService, tokenHash } from './relay.mjs';
 import { QUIT_SAFE, createHost } from './sconnect/host.mjs';
+import { createClient } from './sconnect/client.mjs';
 import { Pairing } from './core/pairing.mjs';
 import qrcodegen from './vendor/qrcodegen.mjs';
 import { RelayHost, ShareConsent, findTailscale, runner, identity } from './core/share.mjs';
@@ -33,7 +35,7 @@ const testMode=process.env.NUTTYPE_TEST==='1';
 if(process.env.NUTTYPE_DATA_DIR)app.setPath('userData',path.resolve(process.env.NUTTYPE_DATA_DIR));
 app.setName('NutType');app.setAppUserModelId('com.squarrel.nuttype');
 if(process.platform==='linux')app.setDesktopName('com.squarrel.nuttype.desktop');
-let hub,overlay,floating,tray,desktop,store,models,modelDownload,modelDownloadId,consent,relayHost,shareConsent,service,loginNote='';
+let hub,overlay,floating,kwin,tray,desktop,store,models,modelDownload,modelDownloadId,consent,relayHost,shareConsent,service,loginNote='';
 // Share with my devices runs the user's Tailscale CLI. Tests point it at a fake script run by NutType's own Node.
 const tailscaleRun=(()=>{
   if(testMode&&process.env.NUTTYPE_TEST_TAILSCALE)return runner({command:process.execPath,prefix:[process.env.NUTTYPE_TEST_TAILSCALE],env:{...process.env,ELECTRON_RUN_AS_NODE:'1'}});
@@ -42,12 +44,14 @@ const tailscaleRun=(()=>{
 const NO_TAILSCALE='Install Tailscale and sign in to share.';
 // Test only (QA emulator): QR pairing on the loopback relay at this URL, with the QA app's scheme.
 const testPairUrl=testMode?process.env.NUTTYPE_TEST_PAIR_URL:undefined;
-let pairing,sconnect;
+let pairing,sconnect,sconnectClient;
 let updater,updateTarget,updateQuitting=false,aiWork=0;
 // Meeting language-model and speaker work: no status phase, so the update's busy check counts it here.
 const AI_WORK=new Set(['meetings-chat','meeting-skill','meeting-diarize','meeting-summary','meeting-chat']);
 // Build-time sconnect values (src/sconnect/defaults.json, written by CI); none: this build has no sign-in.
 const sconnectDefaults=()=>{try{return JSON.parse(fs.readFileSync(new URL('./sconnect/defaults.json',import.meta.url),'utf8'));}catch{return {};}};
+// Test only (desktop journey): these sconnect values on this platform, signed out; nothing reaches the network.
+const sconnectTest=testMode&&process.env.NUTTYPE_TEST_SCONNECT?JSON.parse(process.env.NUTTYPE_TEST_SCONNECT):null;
 // Windows portable builds run from a temporary folder: register the launcher itself. Same path and arguments to enable and disable.
 const loginItem={path:process.env.PORTABLE_EXECUTABLE_FILE??process.execPath,args:['--hidden']};
 const startHidden=process.argv.includes('--hidden')||(process.platform==='darwin'&&app.getLoginItemSettings().wasOpenedAtLogin);
@@ -58,12 +62,14 @@ const busyError=message=>Object.assign(new Error(message),{busy:true});
 // Managed model files are verified before the worker opens them (src/core/models.mjs).
 const speech=new Speech({verify:file=>models?.verify(file)});
 let status={phase:'idle',message:'Ready when you are.'},recording,operation,meeting;
-let meetingWarned,sequence=0,lastDictation,lastTransform,pushStarted=0,releaseTimer,stopPending=false,correctionTimer,dockHold;
+let meetingWarned,sequence=0,lastDictation,lastTransform,pushStarted=0,pushHold,latching,latched,releaseTimer,stopPending=false,correctionTimer,dockHold;
 const dataRoot=()=>app.getPath('userData');
 const audioRoot=()=>path.join(dataRoot(),'audio');
 const send=(channel,data)=>{for(const window of [hub,overlay,floating])if(window&&!window.isDestroyed())window.webContents.send(channel,data);};
 // Quit waits for the connector: nothing may leave idle then, even work that awaited before starting (it would veto quit).
-const setStatus=(phase,message)=>{if(phase!=='idle'&&(sconnect?.quitting||updateQuitting))throw new Error('NutType is quitting.');status={phase,message};send('nuttype:status',status);};
+// Quit holds for the sconnect connector or the KWin dock unload: start nothing new meanwhile.
+const quitting=()=>!!(sconnect?.quitting||kwin?.quitting);
+const setStatus=(phase,message)=>{if(phase!=='idle'&&(quitting()||updateQuitting))throw new Error('NutType is quitting.');status={phase,message};send('nuttype:status',status);};
 const broadcast=()=>send('nuttype:changed',{});
 // One rule for a model file chosen by path: an existing regular file ending in .gguf (any case).
 const isModelFile=file=>file.toLowerCase().endsWith('.gguf')&&!!fs.statSync(file,{throwIfNoEntry:false})?.isFile();
@@ -83,14 +89,15 @@ function checkShortcuts(settings,previous){
   if(shortcuts.some(s=>!s.includes('+')||s.length>100))throw new Error('Choose shortcuts with a modifier and key.');
   // Only pairs with a changed shortcut count, so one older overlapping pair never blocks repairing another.
   const changed=SHORTCUT_KEYS.filter(key=>settings[key]!==previous[key]);
-  if(changed.some(key=>SHORTCUT_KEYS.some(other=>other!==key&&overlapping([settings[key],settings[other]]))))throw new Error('Each shortcut needs its own keys: one shortcut cannot hold all the keys of another.');
+  if(changed.some(key=>holdRefused(key,settings[key])))throw new Error('Only Push to talk can use modifiers alone. Add a letter, number, F-key or Space.');
+  if(changed.some(key=>SHORTCUT_KEYS.some(other=>other!==key&&overlapping({[key]:settings[key],[other]:settings[other]}))))throw new Error('Each shortcut needs its own keys: one shortcut cannot hold all the keys of another.');
 }
 const SHORTCUT_KEYS=['dictationShortcut','toggleShortcut','commandShortcut','polishShortcut','scratchpadShortcut'];
-// Press-to-set: while Settings listens for a new shortcut, Windows binds nothing and shortcut() starts nothing (Linux portals keep theirs).
+// Press-to-set: while Settings listens for a new shortcut, a live-binding helper (Windows, Linux keyboard) binds nothing and shortcut() starts nothing (Linux portals keep theirs).
 let shortcutCapture=false,captureId,bindChain=Promise.resolve();
-// Windows binds run one at a time; each reads the wanted set when it runs, so the last one always matches capture and saved settings.
+// Live binds run one at a time; each reads the wanted set when it runs, so the last one always matches capture and saved settings.
 const bindQueued=get=>{const run=bindChain.then(()=>desktop.bind(get()));bindChain=run.catch(()=>{});return run;};
-const rebind=()=>desktop&&process.platform==='win32'?bindQueued(()=>shortcutCapture?{}:bindings()):Promise.resolve();
+const rebind=()=>desktop?.liveBind?bindQueued(()=>shortcutCapture?{}:bindings()):Promise.resolve();
 // Capture left open (hub hidden, blurred, reloaded or crashed mid-press) must not leave every shortcut unbound.
 const endCapture=()=>{if(shortcutCapture){shortcutCapture=false;rebind().catch(error=>send('nuttype:error',error.message));}};
 // Speech-server token lives outside nuttype.json: exports, backups and renderer never see it. Bound to one server origin.
@@ -112,11 +119,19 @@ function cloudState(){
   const value=cloudRead(),relay=value.pairing?.relay??value.pending?.relay;
   return {available,paired:!!value.pairing,pending:!!value.pending,selected:!!(value.pairing&&value.selected),relay:relay?new URL(relay).host:'',name:value.pairing?.name??'',signedIn:!!relay&&typeof value.tokens?.[relay]==='string'};
 }
-const transcribe=(audio,vocabulary,signal)=>{
-  const cloud=cloudSelected();
-  return transcribeAudio({settings:store.state.settings,credential:speechCredential(),local:payload=>speech.request('transcribe',payload),audio,vocabulary,signal,cloud:cloud?options=>cloudTranscribe({cloud,...options,onSignIn:cloudSignedOut}):undefined});
+// sconnect client state (Transcribe with): no network. Signed out or no client: nothing pinned.
+const sconnectState=()=>sconnectClient?.status()??{signedIn:false,pin:null,pinNote:null};
+// host: the pinned computer's label; '' plans the route without it.
+const currentRoute=(host=(s=>s.unreadable?CHOSEN:s.pin?.label)(sconnectState()))=>routePlan({settings:store.state.settings,credential:speechCredential(),cloud:!!cloudSelected(),sconnect:host});
+// meeting: chunks stay off sconnect (this computer, or the cloud relay or speech server as before).
+// The client sends only to the computer pinned when the route was planned here; a pin changed since falls back to local.
+// Unreadable sconnect state: the sconnect route fails at once, so the audio stays on this computer (local fallback).
+const CHOSEN='Your chosen computer',unreadable={host:CHOSEN,transcribe:()=>Promise.reject(new Error('Its settings could not be read.'))};
+const transcribe=(audio,vocabulary,signal,{meeting=false}={})=>{
+  const cloud=cloudSelected(),st=meeting?{}:sconnectState(),pin=st.pin;
+  return transcribeAudio({settings:store.state.settings,credential:speechCredential(),local:payload=>speech.request('transcribe',payload),audio,vocabulary,signal,cloud:cloud?options=>cloudTranscribe({cloud,...options,onSignIn:cloudSignedOut}):undefined,sconnect:st.unreadable?unreadable:pin?{host:pin.label,transcribe:options=>sconnectClient.transcribe({...options,environmentId:pin.id})}:undefined});
 };
-function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),floatingAvailable:!!floating,loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?.status()??null,route:(({kind,fallback,note})=>({kind,fallback,note}))(routePlan({settings:store.state.settings,credential:speechCredential(),cloud:!!cloudSelected()})),update:updater?.state(),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
+function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,liveShortcuts:!!desktop?.liveBind,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),floatingAvailable:!!floating,loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?{...sconnect.status(),...sconnectState()}:null,route:{...(({kind,fallback,note,host})=>({kind,fallback,note,host}))(currentRoute()),unpinned:currentRoute('').kind},update:updater?.state(),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
 function showHub(page){hub.show();hub.focus();if(page)hub.webContents.send('nuttype:navigate',page);}
 // Edge dock: a thin pill on the primary work area's right edge, the open stack while hovered.
 function placeFloating(open=false){if(!floating||floating.isDestroyed())return;const area=screen.getPrimaryDisplay().workArea,[width,height]=open?[240,140]:[6,48];floating.setBounds({x:area.x+area.width-width,y:Math.round(area.y+(area.height-height)/2),width,height});}
@@ -124,7 +139,13 @@ function placeFloating(open=false){if(!floating||floating.isDestroyed())return;c
 // shortcut() reaches startRecording's ++sequence synchronously, so press reads its id at once.
 // A dock release stops its own recording directly: the keyboard path would arm the double-tap timer.
 function releaseDock(){const id=dockHold;dockHold=undefined;if(id!==undefined&&id===sequence)stopRecording();}
-function applyFloating(){if(!floating||floating.isDestroyed())return;if(!store.state.floatingButton){floating.hide();return;}placeFloating();floating.showInactive();floating.setAlwaysOnTop(true,'floating');}
+const showFloating=()=>{placeFloating();floating.showInactive();floating.setAlwaysOnTop(true,'floating');};
+// KDE Wayland: the dock shows only once its KWin script runs (unplaced it would sit mid-screen); off unloads the script.
+function applyFloating(){
+  if(!floating||floating.isDestroyed())return;const on=store.state.floatingButton;if(!on)floating.hide();
+  if(!kwin){if(on)showFloating();return;}
+  kwin.set(on).then(()=>{if(on&&store.state.floatingButton&&!floating.isDestroyed())showFloating();},error=>{floating.hide();send('nuttype:error',`Floating button needs KWin scripting: ${error.message}`);});
+}
 function showOverlay(){if(overlay&&!overlay.isDestroyed()){overlay.showInactive();overlay.setAlwaysOnTop(true,'floating');}}
 function audioPath(name){if(typeof name!=='string'||!/^[-a-zA-Z0-9_.]+\.(wav|f32)$/.test(name))throw new Error('Invalid recording reference.');return path.join(audioRoot(),name);}
 function persistAudio(samples,suffix='wav'){fs.mkdirSync(audioRoot(),{recursive:true,mode:0o700});const name=`${randomUUID()}.${suffix}`;fs.writeFileSync(audioPath(name),suffix==='wav'?wav(samples):Buffer.from(samples.buffer,samples.byteOffset,samples.byteLength),{mode:0o600});return name;}
@@ -168,7 +189,7 @@ function learnAfterInsertion(text,context){
 }
 
 async function startRecording({destination='external',mode='dictation'}={}){
-  if(sconnect?.quitting)throw new Error('NutType is quitting.');
+  if(quitting())throw new Error('NutType is quitting.');
   if(status.phase!=='idle')throw busyError('Finish current recording or rewrite first.');
   if(meeting)throw new Error('Pause or stop meeting capture before dictation.');
   if(!store.state.settings.modelPath)throw new Error('Choose a local speech model in Settings first.');
@@ -198,7 +219,7 @@ async function finishRecording(payload){
   const recoveryFile=persistAudio(audio.samples,'f32');
   const controller=new AbortController();operation=controller;
   try{
-    setStatus('processing',cloudSelected()?'Transcribing through cloud relay…':store.state.settings.speechServer?'Transcribing on speech server…':'Transcribing on your model…');
+    {const plan=currentRoute();setStatus('processing',{sconnect:`Transcribing on ${plan.host} through sconnect…`,cloud:'Transcribing through cloud relay…',server:'Transcribing on speech server…'}[plan.kind]??'Transcribing on your model…');}
     const transcript=await transcribe(audio.samples.buffer,store.state.dictionary.map(x=>x.word),controller.signal);
     if(current.id!==sequence||controller.signal.aborted)return {cancelled:true};
     let result;
@@ -252,14 +273,17 @@ async function transformSelected(id,explicitText){
 }
 
 // A quick push-to-talk release stops after 250 ms (a second press latches hands-free); that stop is for its own recording only.
+// The second press latches on its clean release: a key joining a hold before then (cancelled) still drops the recording.
+// Latch state is keyed by sequence, not stored on recording: it holds while the context lookup runs and recording does not exist yet.
 function shortcut(action,pressed){
-  if(sconnect?.quitting)return; // quit waits for the connector: start nothing that could veto it
+  if(quitting())return; // quit waits for the connector or the dock unload: start nothing that could veto it
   if(pressed&&shortcutCapture)return; // Settings is listening for a new shortcut
-  if(!pressed){if(action==='dictate'&&!recording?.handsFree){if(Date.now()-pushStarted<200){const id=sequence;releaseTimer=setTimeout(()=>{releaseTimer=undefined;if(id===sequence)stopRecording();},250);}else stopRecording();}return;}
+  if(!pressed){if(action==='dictate'&&latching===sequence){latching=undefined;latched=sequence;if(status.phase==='recording')setStatus('recording','Hands-free. Press toggle shortcut or Stop to finish.');}
+    else if(action==='dictate'&&latched!==sequence){if(Date.now()-pushStarted<200){const id=sequence;releaseTimer=setTimeout(()=>{releaseTimer=undefined;if(id===sequence)stopRecording();},250);}else stopRecording();}return;}
   const attempt=async()=>{
     if(action==='cancel'){if(status.phase!=='idle')await cancel();return;}
     if(action==='scratchpad'){showHub('scratchpad');return;}
-    if(action==='dictate'){if(releaseTimer&&Date.now()-pushStarted<450&&recording){clearTimeout(releaseTimer);releaseTimer=undefined;recording.handsFree=true;setStatus('recording','Hands-free. Press toggle shortcut or Stop to finish.');return;}pushStarted=Date.now();await startRecording();return;}
+    if(action==='dictate'){if(releaseTimer&&Date.now()-pushStarted<450&&pushHold===sequence&&(recording||status.phase==='starting')){clearTimeout(releaseTimer);releaseTimer=undefined;latching=sequence;return;}pushStarted=Date.now();const before=sequence,run=startRecording();pushHold=sequence!==before?sequence:undefined;await run;return;}
     // Starting (context lookup pending) has no recording yet: stop once capture is ready, never start a second.
     if(action==='toggle'){if(recording||status.phase==='starting')stopRecording();else await startRecording();return;}
     if(action==='command'){if(recording||status.phase==='starting')stopRecording();else await startRecording({mode:'command'});return;}
@@ -267,6 +291,9 @@ function shortcut(action,pressed){
   };
   attempt().catch(error=>{if(!error.busy)setStatus('idle',error.message);send('nuttype:error',error.message);});
 }
+
+// A hold shortcut another key joined (Control+Super+E belongs to another shortcut or app): drop the recording its press started, never transcribe it.
+function holdCancelled(action){if(action!=='dictate'||pushHold===undefined||pushHold!==sequence||latched===sequence)return;pushHold=undefined;latching=undefined;if(status.phase==='starting'||status.phase==='recording')dropCapture('Cancelled.');}
 
 async function shareDetect(){
   if(!tailscaleRun)return {reason:NO_TAILSCALE};
@@ -276,14 +303,22 @@ async function shareDetect(){
 
 async function invoke(action,input={}){
   if(!input||typeof input!=='object'||Array.isArray(input))throw new Error('Invalid request.');
-  if(sconnect?.quitting&&!QUIT_SAFE.has(action))throw new Error('NutType is quitting.');
+  if(quitting()&&!QUIT_SAFE.has(action))throw new Error('NutType is quitting.');
   switch(action){
     case 'state':return publicState();
-    case 'sconnect-sign-in':sconnect.signIn();return true;
+    // Sign-in only (Linux): the client's key needs the keychain, so no keychain means no sign-in, never a plaintext key.
+    case 'sconnect-sign-in':if(!sconnect.status().hosting)checkStorage(safeStorage,process.platform,'sconnect');sconnect.signIn();return true;
     case 'sconnect-cancel':sconnect.cancel();return true;
     case 'sconnect-sign-out':sconnect.signOut();return true;
     case 'sconnect-retry':sconnect.retry();return true;
     case 'sconnect-open':{const url=sconnect.status().url;if(url)shell.openExternal(url);return true;}
+    // Transcribe with: the account's other computers; pinning one probes NutType there first. '' is this computer.
+    case 'sconnect-computers':{if(!sconnectClient)throw new Error('This build has no sign-in.');try{return await sconnectClient.environments();}finally{broadcast();}}
+    case 'sconnect-pin':{
+      if(!sconnectClient)throw new Error('This build has no sign-in.');
+      const id=input.id===''?'':boundedString(input.id,'Computer',128);
+      try{return await sconnectClient.pin(id);}finally{broadcast();}
+    }
     case 'record':await startRecording(input);return true;
     case 'stop':stopRecording();return true;
     case 'cancel':await cancel();return true;
@@ -294,9 +329,9 @@ async function invoke(action,input={}){
     // Each capture carries the renderer's id: an end or a save from an older capture never ends a newer one.
     case 'shortcut-capture':{const on=input.on===true;if(on)captureId=input.id;else if(input.id!==captureId)return true;if(on===shortcutCapture)return true;shortcutCapture=on;await rebind();return true;}
     case 'settings':{
-      // Windows binds a changed shortcut set before saving: a key the helper refuses keeps the old shortcuts, saved and bound.
+      // A live-binding helper binds a changed shortcut set before saving: a key the helper refuses keeps the old shortcuts, saved and bound.
       // The bind is awaited first, so the save below reads the newest settings and cannot undo a change made meanwhile.
-      if(desktop&&process.platform==='win32'&&SHORTCUT_KEYS.some(key=>Object.hasOwn(input.settings??{},key)&&input.settings[key]!==store.state.settings[key])){
+      if(desktop?.liveBind&&SHORTCUT_KEYS.some(key=>Object.hasOwn(input.settings??{},key)&&input.settings[key]!==store.state.settings[key])){
         const probe=validateSettings(input.settings,store.state.settings);checkShortcuts(probe,store.state.settings);await bindQueued(()=>bindingsOf(probe));}
       const previousSettings=store.state.settings;
       if(input.settings?.llmUrl)localEndpoint(input.settings.llmUrl);
@@ -311,10 +346,10 @@ async function invoke(action,input={}){
       store.update(s=>{s.settings=settings;if(settings.microphone!==previousSettings.microphone)delete s.microphonePriority;});nativeTheme.themeSource=settings.theme;
       if(originOf(settings.speechServer)!==originOf(previousSettings.speechServer))fs.rmSync(tokenFile(),{force:true});
       if(!testMode&&settings.startup!==previousSettings.startup){app.setLoginItemSettings({openAtLogin:settings.startup,...loginItem});loginNote='';}
-      // Saved: capture is over. Windows binds the saved set (again, if a blur rebound the old one meanwhile). Linux portals bind at start only.
+      // Saved: capture is over. A live-binding helper binds the saved set (again, if a blur rebound the old one meanwhile). Linux portals bind at start only.
       // A capture's own save ends it; a capture started while this save awaited keeps its unbind.
       const ended=shortcutCapture&&input.capture!==undefined&&input.capture===captureId;if(ended)shortcutCapture=false;
-      if(desktop&&(changedShortcuts||ended)){if(process.platform==='win32')await rebind();else if(changedShortcuts)try{await desktop.bind(bindings());}catch(error){send('nuttype:error',error.message);}}
+      if(desktop&&(changedShortcuts||ended)){if(desktop.liveBind)await rebind();else if(changedShortcuts)try{await desktop.bind(bindings());}catch(error){send('nuttype:error',error.message);}}
       await relayHost.transition();prune();broadcast();return publicState();
     }
     case 'mic-priority':{const order=validatePriority(input.order);store.update(s=>{s.microphonePriority=order;s.settings.microphone=legacyMicrophone(order);});broadcast();return priorityOf(store.state);}
@@ -390,7 +425,7 @@ async function invoke(action,input={}){
       // From the busy check to quit nothing new starts, also while GitHub confirms the release: setStatus and meeting
       // AI work refuse while updateQuitting, and the relay's one speech slot stays taken, so no dictation or phone
       // transcription can finish only to be cut off by the quit. A failed confirm hands both back.
-      const idle=!meeting&&status.phase==='idle'&&!operation&&!modelDownload&&!aiWork&&!sconnect?.quitting;
+      const idle=!meeting&&status.phase==='idle'&&!operation&&!modelDownload&&!aiWork&&!quitting();
       if(!idle||!service.claim())throw new Error('Stop recording or cancel the current action, then restart to update.');
       updateQuitting=true;
       let staged;try{staged=await updater.confirm();}catch(error){updateQuitting=false;service.release();throw error;}
@@ -551,7 +586,7 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
       const start=Number(input.start)||0;
       store.update(s=>{const entry=s.meetings.find(x=>x.id===input.id);entry.audioFiles.push(audioFile);entry.audioChunks??=[];entry.audioChunks.push({file:audioFile,start,duration:data.duration});});
       if(data.silent)return {text:''};
-      const transcript=await transcribe(data.samples.buffer,[]);
+      const transcript=await transcribe(data.samples.buffer,[],undefined,{meeting:true});
       if(transcript.warning&&meetingWarned!==input.id){meetingWarned=input.id;send('nuttype:error',transcript.warning);}
       const segment={id:randomUUID(),start,duration:data.duration,text:transcript.text,speaker:'Speaker 1'};
       store.update(s=>{s.meetings.find(x=>x.id===input.id).segments.push(segment);});broadcast();return segment;
@@ -589,10 +624,12 @@ function createWindows(){
   hub=new BrowserWindow({width:1180,height:820,minWidth:920,minHeight:640,title:'NutType',icon:appIcon,backgroundColor:'#f7f8f9',show:!testMode&&!startHidden,webPreferences});
   overlay=new BrowserWindow({width:680,height:112,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,webPreferences});
   overlay.setPosition(Math.round((requireScreen().width-680)/2),requireScreen().height-160);
-  // Wayland has no reliable always-on-top: no dock there (forced X11 and headless runs keep it).
+  // Wayland clients cannot place or raise windows: no dock there (forced X11 and headless runs keep it), except on KDE,
+  // where a KWin script places it (src/platform/kwin.mjs). Plasma 5 lacks the KWin 6 script API: no dock there either.
   const wayland=process.platform==='linux'&&!['x11','headless'].includes(app.commandLine.getSwitchValue('ozone-platform'))&&(process.env.XDG_SESSION_TYPE==='wayland'||!!process.env.WAYLAND_DISPLAY);
-  // Never focusable: the app the user types in keeps focus, so dictation pastes there.
-  if(!wayland)floating=new BrowserWindow({width:6,height:48,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,hasShadow:false,webPreferences});
+  if(wayland&&/(^|:)KDE(:|$)/.test(process.env.XDG_CURRENT_DESKTOP??'')&&Number(process.env.KDE_SESSION_VERSION)>=6)kwin=kwinDock({file:path.join(dataRoot(),'kwin-dock.js')});
+  // Never focusable: the app the user types in keeps focus, so dictation pastes there. The KWin script matches this title.
+  if(!wayland||kwin)floating=new BrowserWindow({title:DOCK_TITLE,width:6,height:48,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,hasShadow:false,webPreferences});
   for(const win of [hub,overlay,floating].filter(Boolean)){
     win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
     win.webContents.on('will-navigate',(event,url)=>{if(![pathToFileURL(renderer).href,pathToFileURL(overlayFile).href,pathToFileURL(floatingFile).href].includes(url))event.preventDefault();});
@@ -627,7 +664,11 @@ else{
     service=relayService({store,speech,onChange:broadcast});shareConsent=new ShareConsent(path.join(dataRoot(),'share.json'));
     relayHost=new RelayHost({run:tailscaleRun??(()=>Promise.reject(new Error(NO_TAILSCALE))),consent:shareConsent,service,settings:()=>store.state.settings,onChange:broadcast,pairOnLocal:!!testPairUrl,startServer:options=>startRelay({store,speech,service,onChange:broadcast,...options})});
     {const appServer=createRelayServer({store,speech,service,onChange:broadcast,agentToken:()=>sconnect?.bearer()});
-    sconnect=createHost({dir:path.join(dataRoot(),'sconnect'),defaults:sconnectDefaults(),appServer,openExternal:url=>shell.openExternal(url),onChange:broadcast,log:line=>console.log(line)});}
+    const dir=path.join(dataRoot(),'sconnect'),defaults=sconnectTest??sconnectDefaults();
+    sconnect=createHost({dir,defaults,appServer,openExternal:url=>shell.openExternal(url),onChange:broadcast,onSignOut:()=>sconnectClient?.reset(),log:line=>console.log(line)});
+    // The desktop client shares the host's sign-in: same Clerk client and token file, read through the host's queue.
+    const {available,configured}=sconnect.status();
+    if(available&&configured){try{sconnectClient=createClient({dir:sconnect.stateDir,relay:defaults.relay,clerkBinding:{fapi:defaults.fapi,clientId:defaults.client},clerkToken:signal=>sconnect.clerkToken(signal),safe:safeStorage});}catch(error){console.log(`sconnect client: ${error.message}`);}}}
     pairing=relayHost.pairing=new Pairing({addDevice:name=>pairDevice(store,name),deviceExists:token=>store.state.devices.some(device=>device.hash===tokenHash(token)),live:listener=>relayHost.live(listener),admitting:()=>relayHost.live(relayHost.server),grant:()=>testPairUrl?'test':relayHost.grantId,generation:()=>relayHost.generation});
     // Read-only check: an entry Windows disabled, at an older path or without --hidden is reported, never rewritten.
     // Electron reports no arguments for Windows entries, so the Run value itself is read for --hidden.
@@ -660,7 +701,7 @@ else{
     tray.setContextMenu(Menu.buildFromTemplate([{label:'Open NutType',click:()=>showHub()},{label:'Start / stop dictation',click:()=>shortcut('toggle',true)},{label:'Scratchpad',click:()=>showHub('scratchpad')},{type:'separator'},{label:'Quit',click:()=>{app.isQuitting=true;app.quit();}}]));tray.on('click',()=>showHub());
     }
     speech.on('status',message=>{if(status.phase==='processing')setStatus('processing',message);});
-    if(!testMode){try{desktop=await createDesktop(bindings());desktop.on('pressed',action=>shortcut(action,true));desktop.on('released',action=>shortcut(action,false));desktop.on('warning',message=>send('nuttype:error',message));}catch(error){send('nuttype:error',`Native shortcuts unavailable: ${error.message}`);}}
+    if(!testMode){try{desktop=await createDesktop(bindings());desktop.on('pressed',action=>shortcut(action,true));desktop.on('released',action=>shortcut(action,false));desktop.on('cancelled',holdCancelled);desktop.on('warning',message=>send('nuttype:error',message));if(desktop.notice)send('nuttype:error',desktop.notice);}catch(error){send('nuttype:error',`Native shortcuts unavailable: ${error.message}`);}}
     await relayHost.transition();broadcast();
     sconnect.start();
     // In-app update: released Windows portable exe and Linux AppImage only. The launcher path stays the same after a swap.
@@ -668,5 +709,8 @@ else{
     updater=new Updater({platform:process.platform,target:updateTarget,version:app.getVersion(),onChange:()=>broadcast(),onProgress:(bytes,size)=>send('nuttype:update-progress',{bytes,size})});updater.start();broadcast();
   }).catch(error=>{dialog.showErrorBox('NutType cannot start',error.message);app.quit();});
 }
-app.on('before-quit',event=>{if(meeting||status.phase!=='idle'){event.preventDefault();app.isQuitting=false;showHub(meeting?'meetings':undefined);send('nuttype:error','Stop recording or cancel current action before quitting. Your words stay recoverable.');return;}if(sconnect?.holdQuit(event,app))return;app.isQuitting=true;relayHost?.quit();desktop?.close();speech.close();globalShortcut.unregisterAll();});
+app.on('before-quit',event=>{if(meeting||status.phase!=='idle'){event.preventDefault();app.isQuitting=false;showHub(meeting?'meetings':undefined);send('nuttype:error','Stop recording or cancel current action before quitting. Your words stay recoverable.');return;}if(sconnect?.holdQuit(event,app))return;
+  // The dock's KWin script unloads before NutType exits; KWin is given 2 s at most, once.
+  if(kwin?.holdQuit(event,app))return;
+  app.isQuitting=true;relayHost?.quit();desktop?.close();speech.close();globalShortcut.unregisterAll();});
 app.on('window-all-closed',()=>{if(testMode)app.quit();});

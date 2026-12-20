@@ -68,11 +68,11 @@ function host(t, opts = {}) {
   // AbortSignal.timeout timers are unref'd; Electron keeps the loop alive in the app, this does in tests.
   const keep = setInterval(() => {}, 1000);
   t.after(() => clearInterval(keep));
-  const dir = path.join(tmpDir(t), 'sconnect');
+  const dir = opts.dir ?? path.join(tmpDir(t), 'sconnect');
   const net_ = opts.net ?? network();
   const states = [];
-  const h = createHost({ dir, defaults: DEFAULTS, appServer: opts.appServer ?? new EventEmitter(), fetch: net_.fetch, spawn: opts.spawn, killProcess: (proc, sig) => proc.kill(sig), platform: 'win32', cloudflaredOverride: opts.override === undefined ? EXE : opts.override, label: 'Test PC', limits: { ...quick, ...opts.limits }, onChange: s => states.push(s.state), cloudflared: opts.cloudflared, openExternal: () => {}, log: opts.log ?? (process.env.HOST_LOG ? l => console.error('LOG', l) : () => {}) });
-  return { h, dir, net: net_, states };
+  const h = createHost({ dir, defaults: DEFAULTS, appServer: opts.appServer ?? new EventEmitter(), fetch: net_.fetch, spawn: opts.spawn, killProcess: (proc, sig) => proc.kill(sig), platform: opts.platform ?? 'win32', cloudflaredOverride: opts.override === undefined ? EXE : opts.override, label: 'Test PC', limits: { ...quick, ...opts.limits }, onChange: s => states.push(s.state), cloudflared: opts.cloudflared, openExternal: () => {}, log: opts.log ?? (process.env.HOST_LOG ? l => console.error('LOG', l) : () => {}) });
+  return { h, dir: h.stateDir, base: dir, net: net_, states };
 }
 
 test('verification page: Clerk host or its accounts. sibling, https only', () => {
@@ -105,6 +105,102 @@ test('Cancel while the Clerk poll is held settles at once; a later approval link
   await new Promise(r => setTimeout(r, 50));
   assert.deepEqual(n.relayCalls(), []);
   assert.ok(states.includes('signing-in'));
+});
+
+test('sign-in and hosting by platform: Windows both, Linux sign-in only, others neither', t => {
+  for (const [platform, available, hosting] of [['win32', true, true], ['linux', true, false], ['darwin', false, false]])
+    assert.deepEqual((({ available: a, hosting: h }) => [a, h])(host(t, { platform }).h.status()), [available, hosting], platform);
+});
+
+test('Linux sign-in only: no download, link or connector; relaunch stays signed in; sign-out leaves nothing', async t => {
+  const sp = fakeSpawn();
+  const { h, dir, base, net: n, states } = host(t, { platform: 'linux', override: '', spawn: sp.spawn });
+  await h.start();
+  assert.equal(h.status().state, 'signed-out');
+  const signIn = h.signIn();
+  await until(() => n.hold.token);
+  n.hold.token(json(200, { access_token: 'at', expires_in: 3600, refresh_token: 'rt', id_token: idToken(USER) }));
+  await signIn;
+  assert.equal(h.status().state, 'signed-in');
+  assert.ok(!states.includes('downloading') && !states.includes('linking'));
+  assert.deepEqual(readJson(dir, 'account.json'), { state: 'signed-in', relayIssuer: RELAY, cloudUserId: USER });
+  assert.equal(readJson(dir, 'clerk.json').userId, USER);
+  assert.equal(readJson(dir, 'link.json'), null);
+  assert.deepEqual(n.calls.filter(c => !c.startsWith(`POST ${FAPI}/oauth/`)), [], 'only Clerk: no relay, no download');
+  assert.equal(sp.children.length, 0);
+  assert.equal(await h.clerkToken(), 'at');
+  if (process.platform !== 'win32') assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  const again = host(t, { platform: 'linux', override: '', spawn: sp.spawn, dir: base }).h; // relaunch
+  await again.start();
+  assert.equal(again.status().state, 'signed-in', again.status().error);
+  // Relay changed (another build): signed out and cleaned up, pin and key too; signing in again as the same user brings no pin back.
+  writeJson(dir, 'pin.json', { environmentId: 'env-a', label: 'Host A', userId: USER });
+  writeJson(dir, 'client-key', 'sealed');
+  writeJson(dir, 'account.json', { ...readJson(dir, 'account.json'), relayIssuer: 'https://old-relay.example.test' });
+  const moved = host(t, { platform: 'linux', override: '', spawn: sp.spawn, net: n, dir: base }).h;
+  await moved.start();
+  assert.equal(moved.status().state, 'signed-out', 'another relay: signed out');
+  assert.deepEqual(fs.readdirSync(dir), [], 'another relay: tokens, account, pin and key removed');
+  n.hold.token = null;
+  const back = moved.signIn();
+  await until(() => n.hold.token);
+  n.hold.token(json(200, { access_token: 'at2', expires_in: 3600, refresh_token: 'rt2', id_token: idToken(USER) }));
+  await back;
+  assert.equal(moved.status().state, 'signed-in');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['account.json', 'clerk.json'], 'no pin or key from the old relay');
+  await moved.signOut();
+  assert.equal(moved.status().state, 'signed-out');
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(n.relayCalls(), []);
+  assert.equal(sp.children.length, 0);
+});
+
+test('Linux keeps its sign-in in its own folder: Windows host files beside it stay byte-identical, sign-out calls no relay', async t => {
+  const { h, dir, base, net: n } = host(t, { platform: 'linux', override: '' });
+  assert.equal(dir, path.join(base, 'client'));
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  writeJson(base, 'link.json', { state: 'linked', relayIssuer: RELAY, cloudUserId: USER });
+  writeJson(base, 'environment.json', { environmentId: 'env-windows' });
+  writeJson(base, 'host.json', { port: 41000, metricsPort: 41001 });
+  writeJson(base, 'clerk.json', clerkTokens());
+  const snapshot = () => Object.fromEntries(['link.json', 'environment.json', 'host.json', 'clerk.json'].map(f => [f, fs.readFileSync(path.join(base, f), 'utf8')]));
+  const before = snapshot();
+  await h.start();
+  assert.equal(h.status().state, 'signed-out', 'a restored Windows link is not a Linux sign-in');
+  const signIn = h.signIn();
+  await until(() => n.hold.token);
+  n.hold.token(json(200, { access_token: 'at', expires_in: 3600, refresh_token: 'rt', id_token: idToken(USER) }));
+  await signIn;
+  assert.equal(h.status().state, 'signed-in');
+  const again = host(t, { platform: 'linux', override: '', dir: base }).h; // restart
+  await again.start();
+  assert.equal(again.status().state, 'signed-in');
+  await h.signOut();
+  assert.equal(h.status().state, 'signed-out');
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(n.relayCalls(), [], 'sign-out unlinked nothing');
+  assert.deepEqual(snapshot(), before, 'Windows host files untouched');
+});
+
+test('Linux sign-in: a grant with no account saves nothing; a new sign-in drops an old pin and key first', async t => {
+  const { h, dir, net: n } = host(t, { platform: 'linux', override: '' });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeJson(dir, 'pin.json', { environmentId: 'env-a', label: 'Host A', userId: USER });
+  writeJson(dir, 'client-key', 'sealed');
+  let signIn = h.signIn();
+  await until(() => n.hold.token);
+  n.hold.token(json(200, { access_token: 'at', expires_in: 3600, refresh_token: 'rt' })); // no id token: no user id
+  await signIn;
+  assert.equal(h.status().state, 'error');
+  assert.match(h.status().error, /no account/);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['client-key', 'pin.json'], 'nothing saved, nothing touched');
+  n.hold.token = null;
+  signIn = h.signIn();
+  await until(() => n.hold.token);
+  n.hold.token(json(200, { access_token: 'at', expires_in: 3600, refresh_token: 'rt', id_token: idToken(USER) }));
+  await signIn;
+  assert.equal(h.status().state, 'signed-in');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['account.json', 'clerk.json']);
 });
 
 test('bad cloudflared download: refused, nothing kept, nothing spawned', async t => {
@@ -369,10 +465,12 @@ test('quit held open by a connector that will not stop: quitting stays set until
 test('main refuses work while quit waits: no phase leaves idle, only state and cancel pass, shortcuts do nothing', () => {
   assert.deepEqual([...QUIT_SAFE], ['state', 'cancel']);
   const main = fs.readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  assert.match(main, /async function invoke\(action,input=\{\}\)\{\n.*\n  if\(sconnect\?\.quitting&&!QUIT_SAFE\.has\(action\)\)throw/);
-  assert.match(main, /function shortcut\(action,pressed\)\{\n  if\(sconnect\?\.quitting\)return;/);
+  // One quit gate: the sconnect connector or the KWin dock unload (src/platform/kwin.mjs).
+  assert.match(main, /const quitting=\(\)=>!!\(sconnect\?\.quitting\|\|kwin\?\.quitting\);/);
+  assert.match(main, /async function invoke\(action,input=\{\}\)\{\n.*\n  if\(quitting\(\)&&!QUIT_SAFE\.has\(action\)\)throw/);
+  assert.match(main, /function shortcut\(action,pressed\)\{\n  if\(quitting\(\)\)return;/);
   // Work that awaited (target context) before starting still cannot leave idle: the one gate is setStatus (also while an update restarts).
-  assert.match(main, /const setStatus=\(phase,message\)=>\{if\(phase!=='idle'&&\(sconnect\?\.quitting\|\|updateQuitting\)\)throw new Error\('NutType is quitting\.'\);status=/);
+  assert.match(main, /const setStatus=\(phase,message\)=>\{if\(phase!=='idle'&&\(quitting\(\)\|\|updateQuitting\)\)throw new Error\('NutType is quitting\.'\);status=/);
   assert.ok(!/operation=new AbortController\(\);setStatus\('rewriting'/.test(main), 'rewrite claims no operation before the gate');
 });
 

@@ -1,8 +1,8 @@
 # Vendored sconnect agent
 
 Source: repository `Squarrelinc/sconnect`, commit `4d73bee`, directory `agent/`. NutType runs the agent
-inside its own process to give the desktop app a built-in sign-in (Windows). `host.mjs` and
-`write-defaults.mjs` are NutType's own; everything else below comes from the source commit.
+inside its own process to give the desktop app a built-in sign-in (Windows). `host.mjs`,
+`client.mjs` and `write-defaults.mjs` are NutType's own; everything else below comes from the source commit.
 
 | File | Source | Source blob | State |
 | --- | --- | --- | --- |

@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { registerHooks } from 'node:module';
 import { test } from 'node:test';
+import path from 'node:path';
 import { tmpDir } from './sconnect-testkit.mjs';
+import { kwinDock } from '../src/platform/kwin.mjs';
 
 test('rewrite that resumes after quit began stays refused: idle, Cancel allowed, second quit not vetoed', { timeout: 20_000 }, async t => {
   let quitEvents = 0, vetoes = 0, rewriteCalls = 0;
@@ -35,7 +37,7 @@ test('rewrite that resumes after quit began stays refused: idle, Cancel allowed,
       if (url !== mainUrl) return next(url, context);
       const source = Buffer.from(next(url, context).source).toString();
       // Test handle into main's module scope: invoke, phase, operation, and the fixtures main builds in whenReady.
-      return { format: 'module', shortCircuit: true, source: `${source}\nexport const quitTest={invoke,get phase(){return status.phase;},get operation(){return operation;},setup(f){({desktop,store,sconnect,hub,overlay}=f);}};\n` };
+      return { format: 'module', shortCircuit: true, source: `${source}\nexport const quitTest={invoke,shortcut,get phase(){return status.phase;},get operation(){return operation;},setup(f){({desktop,store,sconnect,hub,overlay,kwin}=f);}};\n` };
     },
   });
   let main, createHost;
@@ -81,4 +83,29 @@ test('rewrite that resumes after quit began stays refused: idle, Cancel allowed,
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(quitEvents, 2);
   assert.equal(vetoes, 1, 'second quit not vetoed');
+
+  // KWin dock: while quit waits for the script unload, shortcuts and new work start nothing, then quit completes.
+  const unloading = Promise.withResolvers(), calls = [];
+  const kwin = kwinDock({ file: path.join(dir, 'kwin-dock.js'), pid: 1, bus: { call: async message => {
+    calls.push(message.member);
+    if (message.member === 'unloadScript' && calls.length > 3) await unloading.promise;
+    return { body: message.member === 'loadScript' ? [1] : [true] };
+  } } });
+  await kwin.set(true);
+  main.setup({
+    desktop: { close() {}, context: () => new Promise(() => {}) },
+    store: { state: { transforms: [], settings: { modelPath: 'model.gguf' } } },
+    sconnect: undefined, hub: window, overlay: window, kwin,
+  });
+  app.quit();
+  assert.equal(vetoes, 2, 'quit held for the dock unload');
+  assert.equal(kwin.quitting, true);
+  main.shortcut('dictate', true); main.shortcut('toggle', true);
+  assert.equal(main.phase, 'idle', 'no recording starts during the hold');
+  await assert.rejects(main.invoke('record'), /NutType is quitting/);
+  unloading.resolve();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(calls, ['unloadScript', 'loadScript', 'run', 'unloadScript']);
+  assert.equal(quitEvents, 4);
+  assert.equal(vetoes, 2, 'quit after the unload not vetoed');
 });

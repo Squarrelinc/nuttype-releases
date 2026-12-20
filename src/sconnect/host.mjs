@@ -1,5 +1,6 @@
-// Built-in sconnect agent for NutType desktop (Windows). Sign in with the sconnect account, link this
-// computer, and serve phones through the vendored agent (PROVENANCE.md).
+// Built-in sconnect sign-in for NutType desktop. Windows: sign in with the sconnect account, link this computer,
+// and serve phones through the vendored agent (PROVENANCE.md). Linux: sign in only (account.json), so the desktop
+// client (client.mjs) can transcribe on the account's other computers; this computer is never linked or served.
 // The agent reaches NutType in process (duplexPair), never over a socket: the app server never listens.
 import { spawn as nodeSpawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -9,10 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable, duplexPair } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { LoginRequired, deviceLogin } from './clerk.mjs';
+import { LoginRequired, accessToken, deviceLogin } from './clerk.mjs';
+import { signedInUser } from './client.mjs';
 import * as relay from './relay.mjs';
 import { NotLinked, relayCtx, startRun } from './run.mjs';
-import { parseConfig, readJson, writeJson } from './state.mjs';
+import { ensureDir, parseConfig, readJson, removeFile, writeJson } from './state.mjs';
 
 export const CLOUDFLARED = {
   version: '2026.10.4',
@@ -71,20 +73,26 @@ function sha256File(file) {
 }
 
 /**
- * dir: state dir (<userData>/sconnect). defaults: {relay, fapi, client} or {}. appServer: from createRelayServer
- * with agentToken: () => host.bearer(). Injectable for tests: fetch, spawn, now, timers, openExternal, cloudflared.
+ * dir: state dir (<userData>/sconnect; sign-in only uses its client subfolder, see stateDir). defaults: {relay, fapi, client} or {}. appServer: from createRelayServer
+ * with agentToken: () => host.bearer(). onSignOut: sign-out start and every local cleanup (the desktop client's reset).
+ * Injectable for tests: fetch, spawn, now, timers, openExternal, cloudflared.
  */
-export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch, spawn = nodeSpawn, killProcess, now = Date.now, timers = globalThis, openExternal = () => {}, onChange = () => {}, log = () => {}, platform = process.platform, cloudflared = CLOUDFLARED, cloudflaredOverride /* tests only */, label = os.hostname(), limits = LIMITS }) {
-  const available = platform === 'win32';
+export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch, spawn = nodeSpawn, killProcess, now = Date.now, timers = globalThis, openExternal = () => {}, onChange = () => {}, onSignOut = () => {}, log = () => {}, platform = process.platform, cloudflared = CLOUDFLARED, cloudflaredOverride /* tests only */, label = os.hostname(), limits = LIMITS }) {
+  const available = platform === 'win32' || platform === 'linux'; // sign-in and Transcribe with
+  const hosting = platform === 'win32'; // link and serve this computer (cloudflared and the vendored agent)
+  // Sign-in only keeps all its state in its own folder: Windows host files beside it (restored data) are never read,
+  // changed, unlinked or deleted, and its sign-out never calls the relay (no link.json there).
+  if (!hosting) dir = path.join(dir, 'client');
   const configured = Boolean(defaults?.relay && defaults?.fapi && defaults?.client);
   let view = { state: 'signed-out' };
   let chain = Promise.resolve();
   let attempt = null; // AbortController of the running operation
   let run = null, bearer = null, readyTimer = null;
   let quitting = false;
+  let signoutUnmarked = false; // a sign-out whose marker could not be written: Retry repeats the sign-out, not Start
 
   const set = next => { view = next; onChange(status()); };
-  const status = () => ({ available, configured, ...view });
+  const status = () => ({ available, hosting, configured, ...view });
   const queue = fn => (chain = chain.then(fn, fn));
   const exe = () => cloudflaredOverride || path.join(dir, 'bin', cloudflared.version, 'cloudflared.exe');
   const hostFile = () => readJson(dir, 'host.json') ?? {};
@@ -104,6 +112,7 @@ export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch,
     if (current) queue(async () => { if (run !== current) return; await stopRun(); fail(new Error(CHANGED)); });
     throw new Error(CHANGED);
   };
+  const relayOrigin = () => new URL(defaults.relay).origin;
   const begin = () => { attempt = new AbortController(); return attempt.signal; };
 
   function connectUpstream(_app, oncreate) {
@@ -128,9 +137,11 @@ export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch,
     }
   }
 
-  // Everything but the cloudflared cache: credentials, link, identity, replay markers.
+  // Everything but the cloudflared cache: credentials, link, identity, replay markers. Ends every desktop client operation too.
   function localCleanup() {
     for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) if (name !== 'bin') fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+    signoutUnmarked = false; // signed out by any path: a later Retry never signs out a new sign-in
+    onSignOut();
   }
 
   async function stopRun() {
@@ -172,10 +183,15 @@ export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch,
   }
 
   async function signOutNow() {
-    writeJson(dir, 'host.json', { ...hostFile(), signoutPending: true }); // first: a crash resumes sign-out, never Start
+    onSignOut(); // first: every desktop client operation still running stops (client.mjs), even if nothing below works
+    // Then the marker, so a crash resumes sign-out, never Start. Not written: still signed in, and told so.
+    try { writeJson(dir, 'host.json', { ...hostFile(), signoutPending: true }); signoutUnmarked = false; }
+    catch (error) { signoutUnmarked = true; return fail(new Error(`Sign-out unfinished: ${error.message}`)); }
     await stopRun();
     set({ state: 'signing-out' });
     try {
+      // The client's pin and key go even if the unlink fails; a failed delete takes the retry path like a failed unlink.
+      for (const name of ['pin.json', 'client-key']) removeFile(dir, name);
       if (readJson(dir, 'link.json')) await unlinkBounded();
       localCleanup();
       set({ state: 'signed-out' });
@@ -189,6 +205,14 @@ export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch,
     if (!available || !configured || quitting || run) return; // a running connector already holds the port
     try {
       if (hostFile().signoutPending) return await signOutNow();
+      // Sign-in only: signed in exactly when the client reads so. Anything else (another relay, a broken or partial
+      // sign-in) is cleaned up, pin and key included, so a later sign-in never revives an old choice.
+      if (!hosting) {
+        let user; try { user = signedInUser(dir, relayOrigin(), { fapi: defaults.fapi, clientId: defaults.client }); } catch {}
+        if (user) return set({ state: 'signed-in' });
+        localCleanup();
+        return set({ state: 'signed-out' });
+      }
       const rec = readJson(dir, 'link.json');
       if (!rec) return set({ state: 'signed-out' });
       if (rec.state === 'revoked') { localCleanup(); return set({ state: 'signed-out', note: REMOVED }); }
@@ -209,8 +233,8 @@ export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch,
     const signal = begin();
     const rec = readJson(dir, 'link.json');
     try {
-      set({ state: 'downloading' });
-      if (!hostFile().signoutPending) await ensureCloudflared(signal); // sign-out never waits on a download
+      if (hosting) set({ state: 'downloading' });
+      if (hosting && !hostFile().signoutPending) await ensureCloudflared(signal); // sign-out never waits on a download
       set({ state: 'signing-in' });
       const tokens = await deviceLogin({
         fapi: defaults.fapi, clientId: defaults.client, fetch, now, signal, sleep: abortableSleep(signal, timers),
@@ -223,8 +247,12 @@ export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch,
       signal.throwIfAborted(); // a late approval after Cancel never links
       const owner = rec && (rec.cloudUserId ?? rec.userId);
       if (owner && tokens.userId !== owner) throw new LoginRequired('That is another account. Sign in with the account that linked this computer.');
-      fs.mkdirSync(dir, { recursive: true });
+      if (typeof tokens.userId !== 'string' || !tokens.userId) throw new Error('Sign-in returned no account. Nothing was saved.');
+      if (!hosting) localCleanup(); // sign-in only: a new sign-in starts clean, with no old pin, key or account
+      ensureDir(dir);
       writeJson(dir, 'clerk.json', tokens);
+      // Sign-in only: the account the client may use, for this relay. Sign-out removes it with the rest (localCleanup).
+      if (!hosting) { writeJson(dir, 'account.json', { state: 'signed-in', relayIssuer: relayOrigin(), cloudUserId: tokens.userId }); return set({ state: 'signed-in' }); }
       if (rec) return await resume();
       if (!hostFile().port) {
         const port = await freePort();
@@ -249,8 +277,15 @@ export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch,
 
   return {
     status,
+    /** The state folder this host and the desktop client use (Linux: the client subfolder). */
+    stateDir: dir,
     bearer: () => bearer,
     connectUpstream,
+    /** The desktop client's Clerk token (client.mjs), read on this queue so a refresh never races the host's own (rotated refresh token). */
+    clerkToken: signal => {
+      if (!available || !configured) return Promise.reject(new LoginRequired('not signed in'));
+      return queue(() => { signal?.throwIfAborted(); return accessToken(dir, { fapi: defaults.fapi, clientId: defaults.client, fetch, now, signal }); });
+    },
     get quitting() { return quitting; },
     start: () => queue(resume),
     signIn: () => {
@@ -259,7 +294,7 @@ export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch,
     },
     cancel: () => attempt?.abort(new Error('Cancelled')),
     signOut: () => queue(signOutNow),
-    retry: () => queue(resume),
+    retry: () => queue(() => (signoutUnmarked ? signOutNow() : resume())),
     busy: () => Boolean(run || attempt || view.state === 'starting'),
     /**
      * One-shot quit, called from main's before-quit after the recording guard. First call while busy:

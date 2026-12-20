@@ -48,23 +48,32 @@ export async function remoteTranscribe({ url, token, audio, vocabulary = [], lan
 }
 
 // One reading of the dictation route, shared by transcribeAudio and the Settings "Transcribe with" row, so they never
-// disagree. Order: cloud relay when selected (a paired Tailscale speech server only as its fallback), else the speech
-// server when saved and paired, else this computer. A saved server without a matching token falls to this computer.
-export function routePlan({ settings, credential, cloud }) {
+// disagree. Order: the computer pinned through sconnect (as on Android), else cloud relay when selected (a paired Tailscale
+// speech server only as its fallback), else the speech server when saved and paired, else this computer. A saved server
+// without a matching token falls to this computer. sconnect: the pinned computer's label, or empty.
+export function routePlan({ settings, credential, cloud, sconnect }) {
   let origin = '';
   try { origin = settings.speechServer ? serverOrigin(settings.speechServer) : ''; } catch {}
   const paired = !!origin && credential?.origin === origin && typeof credential.token === 'string';
+  if (sconnect) return { kind: 'sconnect', fallback: 'local', paired, note: '', host: sconnect };
   if (cloud) return { kind: 'cloud', fallback: paired && tailscaleRoute(settings.speechServer) ? 'server' : 'local', paired, note: '' };
   if (!settings.speechServer) return { kind: 'local', fallback: null, paired, note: '' };
   if (!paired) return { kind: 'local', fallback: null, paired, note: 'Speech server has no pairing token.' };
   return { kind: 'server', fallback: 'local', paired, note: '' };
 }
 
-// Caller abort rethrows; any other remote failure uses local model with warning.
-export async function transcribeAudio({ settings, credential, cloud, local, audio, vocabulary = [], signal, fetcher = fetch }) {
+// Caller abort rethrows; any other remote failure uses local model with warning. sconnect: {host, transcribe} or none.
+export async function transcribeAudio({ settings, credential, cloud, sconnect, local, audio, vocabulary = [], signal, fetcher = fetch }) {
   const payload = { ...settings, vocabulary, audio };
-  const plan = routePlan({ settings, credential, cloud: !!cloud });
+  const plan = routePlan({ settings, credential, cloud: !!cloud, sconnect: sconnect?.host });
   const plain = () => remoteTranscribe({ url: settings.speechServer, token: credential.token, audio, vocabulary, language: settings.language, signal, fetcher });
+  if (plan.kind === 'sconnect') {
+    try { return await sconnect.transcribe({ audio, vocabulary, language: settings.language, signal }); }
+    catch (error) {
+      if (signal?.aborted) throw error;
+      return { ...await local(payload), warning: `${plan.host} through sconnect unavailable: ${error.message} Used local model.` };
+    }
+  }
   if (plan.kind === 'cloud') {
     try { return await cloud({ audio, vocabulary, language: settings.language, signal, fallback: plan.fallback === 'server' ? plain : null }); }
     catch (error) {

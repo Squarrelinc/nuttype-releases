@@ -10,7 +10,8 @@ const directory=path.resolve('.test-data',`desktop-${Date.now()}`);fs.mkdirSync(
 const data=defaults();fs.writeFileSync(path.join(directory,'nuttype.json'),JSON.stringify(data));
 const errors=[];
 // Held downloads: model downloads stay open until cancelled, so the journey needs no network.
-const environment={...process.env,NUTTYPE_TEST:'1',NUTTYPE_TEST_HOLD_DOWNLOADS:'1',NUTTYPE_DATA_DIR:directory};delete environment.ELECTRON_RUN_AS_NODE;
+// sconnect values as a Windows or Linux build has them, signed out: the Account row and the Transcribe with chooser show; no network.
+const environment={...process.env,NUTTYPE_TEST:'1',NUTTYPE_TEST_HOLD_DOWNLOADS:'1',NUTTYPE_DATA_DIR:directory,NUTTYPE_TEST_SCONNECT:JSON.stringify({relay:'https://relay.example.test',fapi:'https://clerk.example.test',client:'cli'})};delete environment.ELECTRON_RUN_AS_NODE;
 const launch=()=>electron.launch({args:[...electronArgs,'.', '--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream'],env:environment,timeout:120000});
 // Speech server stub: stalls every request until `transcript` is set, then answers transcription only. Language model calls always stall.
 let transcript,stubRequests=0;
@@ -75,7 +76,7 @@ try{
   await page.getByText('Shortcut saved: Ctrl + Alt + K.').waitFor();assert.equal(await field.inputValue(),'Control+Alt+K');
   assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.scratchpadShortcut,'Control+Alt+K');
   await field.click();await page.keyboard.press('Escape');assert.equal(await field.inputValue(),'Control+Alt+K');
-  await field.click();await page.keyboard.down('Control');await page.keyboard.down('Meta');await page.keyboard.up('Meta');await page.keyboard.up('Control');
+  await field.click();await page.keyboard.down('Control');await page.keyboard.down('Meta');await page.keyboard.press('KeyD');await page.keyboard.up('Meta');await page.keyboard.up('Control');
   await page.getByText('Each shortcut needs its own keys',{exact:false}).waitFor();assert.equal(await field.inputValue(),'Control+Alt+K');
   assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.scratchpadShortcut,'Control+Alt+K');
   // Esc with a modifier held, or an unsupported key, cancels: a later modifier release saves nothing.
@@ -83,7 +84,18 @@ try{
   await page.getByText('Use letters, numbers, F1-F24 or Space. Nothing changed.').waitFor();assert.equal(await field.inputValue(),'Control+Alt+K');
   await field.click();await page.keyboard.down('Control');await page.keyboard.press('Escape');await page.keyboard.down('Alt');await page.keyboard.up('Alt');await page.keyboard.up('Control');
   assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.scratchpadShortcut,'Control+Alt+K');
+  // Modifiers alone: refused for every action but push to talk, which may sit inside the Control+Super+key defaults (the added key cancels the hold).
+  await field.click();await page.keyboard.down('Control');await page.keyboard.down('Meta');await page.keyboard.up('Meta');await page.keyboard.up('Control');
+  await page.getByText('Only Push to talk can use modifiers alone',{exact:false}).waitFor();assert.equal(await field.inputValue(),'Control+Alt+K');
+  const talk=page.locator('#dictationShortcut');
+  await talk.click();await page.keyboard.down('Control');await page.keyboard.down('Meta');await page.keyboard.up('Meta');await page.keyboard.up('Control');
+  await page.getByText('Shortcut saved: Ctrl + Win.').waitFor();assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.dictationShortcut,'Control+Super');
   if(floatingAvailable)assert.equal(await page.getByLabel('Floating dictation button',{exact:true}).isChecked(),true);
+  // Transcribe with, signed out: only the route used without a computer (the paired speech server here) and where to sign in; listing computers is refused.
+  const transcribeWith=page.getByLabel('Transcribe with',{exact:true});assert.equal(await transcribeWith.isDisabled(),true);assert.deepEqual(await transcribeWith.locator('option').allInnerTexts(),['Your speech server (no signed-in computer)']);
+  await page.locator('#transcribe-with-note',{hasText:'Sign in under Environments, Account, to transcribe on your other computers.'}).waitFor();
+  assert.match(await page.evaluate(()=>window.nuttype.call('sconnect-computers').then(()=>'listed',error=>error.message)),/Sign in under Environments, Account, first\./);
+  assert.deepEqual((({signedIn,pin,pinNote})=>({signedIn,pin,pinNote}))((await page.evaluate(()=>window.nuttype.call('state'))).sconnect),{signedIn:false,pin:null,pinNote:null});
   // Test and development runs never update themselves: the card says so and Check for updates is refused.
   await page.locator('#update-body',{hasText:'only in the released Windows and Linux apps'}).waitFor();
   await assert.rejects(page.evaluate(()=>window.nuttype.call('update-check')),/Updates are off in this build/);
@@ -95,6 +107,7 @@ try{
   await page.getByText('Paste the device token from that server.').waitFor();
   // Saved in place: the route row follows main, no redraw.
   await page.getByText('This computer · speech server has no pairing token',{exact:true}).waitFor();
+  await transcribeWith.locator('option',{hasText:/^This computer$/}).waitFor({state:'attached'});
   // A token saved with the form leaves the field empty, so a later URL-only save cannot bind it to another server.
   await page.getByLabel('Speech server token',{exact:true}).fill(speechToken);await page.getByRole('button',{name:'Save settings',exact:true}).click();
   await page.getByText('Saved for this server. Leave empty to keep.').waitFor();assert.equal(await page.getByLabel('Speech server token',{exact:true}).inputValue(),'');
@@ -106,6 +119,9 @@ try{
   assert.match(await page.evaluate(()=>window.nuttype.call('cloud-pair',{code:'nuttype1:bad'}).then(()=>'paired',error=>error.message)),/not a NutType pairing code|system keychain/);
   assert.equal(fs.existsSync(path.join(directory,'cloud-relay')),false);
   await page.getByRole('button',{name:'Environments',exact:true}).click();await page.getByRole('heading',{name:'Cloud relay',exact:true}).waitFor();
+  // Account row: Windows signs in and links this computer (tunnel download); Linux only signs in, to use other computers.
+  const hosting=process.platform==='win32';assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).sconnect.hosting,hosting);
+  await page.locator('#account-text',{hasText:hosting?'downloads Cloudflare\'s tunnel program':'Sign in to transcribe on your other computers.'}).waitFor();await page.locator('#account-actions').getByRole('button',{name:'Sign in',exact:true}).waitFor();
   // Environments rows follow main in place: the loopback listener starting and stopping, on a free port.
   const freePort=await new Promise(done=>{const probe=http.createServer().listen(0,'127.0.0.1',()=>{const {port}=probe.address();probe.close(()=>done(port));});});
   await page.evaluate(port=>window.nuttype.call('settings',{settings:{relayPort:port,relayEnabled:true}}),freePort);

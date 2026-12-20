@@ -46,9 +46,9 @@ export function parsePairingCode(text) {
 }
 
 // Electron safeStorage only; refused when the OS gives no real protection (Linux `basic_text`).
-export function checkStorage(safe, platform = process.platform) {
+export function checkStorage(safe, platform = process.platform, what = 'Cloud relay') {
   if (!safe?.isEncryptionAvailable() || (platform === 'linux' && safe.getSelectedStorageBackend() === 'basic_text'))
-    throw new Error('Cloud relay needs the system keychain to protect its keys, and none is available on this computer.');
+    throw new Error(`${what} needs the system keychain to protect its keys, and none is available on this computer.`);
 }
 // {v:1, pairing?, pending?, tokens?: {relay origin: token}, selected?}. An unreadable file reads as empty: pair again.
 export function readCloud(file, safe) {

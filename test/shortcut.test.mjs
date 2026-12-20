@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modifierOf, keyOf, accelerator, overlapping } from '../src/renderer/shortcut.mjs';
+import { modifierOf, keyOf, accelerator, overlapping, keysOf, isHold, holdRefused } from '../src/renderer/shortcut.mjs';
 
 test('press-to-set turns held keys into bindable accelerators', () => {
   assert.equal(accelerator(new Set(['Super', 'Control']), 'Space'), 'Control+Super+Space', 'fixed modifier order');
@@ -17,10 +17,28 @@ test('press-to-set turns held keys into bindable accelerators', () => {
   assert.deepEqual(['ControlRight', 'MetaLeft', 'OSRight', 'AltLeft', 'KeyA'].map(modifierOf), ['Control', 'Super', 'Super', 'Alt', undefined]);
 });
 
+// First accelerator is Push to talk, then other actions.
+const set = (...values) => Object.fromEntries(values.map((value, i) => [['dictationShortcut', 'toggleShortcut', 'commandShortcut'][i], value]));
 test('shortcuts may not contain each other', () => {
-  assert.equal(overlapping(['Control+Super+Space', 'Control+Super+D', 'Control+Super+E']), false);
-  assert.equal(overlapping(['Control+Super', 'Control+Super+D']), true, 'subset fires with the larger one');
-  assert.equal(overlapping(['Control+Alt+K', 'control+alt+k']), true, 'duplicate');
-  assert.equal(overlapping(['Ctrl+K', 'Control+Alt+K']), true, 'Ctrl and Control are one key to the helper');
-  assert.equal(overlapping(['Win+D', 'Control+Super+D']), true, 'Win and Super too');
+  assert.equal(overlapping(set('Control+Super+Space', 'Control+Super+D', 'Control+Super+E')), false);
+  assert.equal(overlapping(set('Control+Super+D', 'Control+Shift+Super+D')), true, 'subset fires with the larger one');
+  assert.equal(overlapping(set('Control+Super', 'Control+Super+D')), false, 'a hold: D joining cancels it');
+  assert.equal(overlapping(set('Ctrl+Win', 'Control+Alt+Super')), true, 'a hold inside a larger hold');
+  assert.equal(overlapping(set('Control+Super', 'Super+Control')), true, 'same hold twice');
+  assert.equal(overlapping({ toggleShortcut: 'Control+Alt', scratchpadShortcut: 'Control+Alt+K' }), true, 'older saved hold on another action: no new chord beside it');
+  assert.equal(overlapping({ scratchpadShortcut: 'Control+Alt+K', dictationShortcut: 'Control+Alt' }), false, 'any order');
+  assert.equal(overlapping(set('Control+Alt+K', 'control+alt+k')), true, 'duplicate');
+  assert.equal(overlapping(set('Ctrl+K', 'Control+Alt+K')), true, 'Ctrl and Control are one key to the helper');
+  assert.equal(overlapping(set('Win+D', 'Control+Super+D')), true, 'Win and Super too');
+});
+
+test('holds are modifier-only shortcuts', () => {
+  assert.deepEqual([...keysOf('Ctrl+Win+K')], ['control', 'super', 'k']);
+  assert.deepEqual(['Control+Super', 'Control+Alt', 'Control+Super+Space', 'Escape'].map(s => isHold(keysOf(s))), [true, true, false, false]);
+});
+
+test('only push to talk may be a hold', () => {
+  assert.equal(holdRefused('dictationShortcut', 'Control+Super'), false);
+  assert.deepEqual(['toggleShortcut', 'commandShortcut', 'polishShortcut', 'scratchpadShortcut'].map(key => holdRefused(key, 'Ctrl+Win')), [true, true, true, true]);
+  assert.equal(holdRefused('scratchpadShortcut', 'Control+Super+S'), false);
 });

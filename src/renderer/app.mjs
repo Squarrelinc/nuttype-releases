@@ -90,7 +90,7 @@ function openEntry(collection,id){
   $('entry-error').textContent='';$('editor-dialog').showModal();$('entry-fields').querySelector('input')?.focus();
 }
 function cloudCard(c){
-  const status=!c.available?'Unavailable: this computer has no system keychain to protect the relay keys.':c.paired?`Paired with ${c.relay} as ${c.name||'this computer'}. ${c.selected?'In use for dictation.':'Paused.'} ${c.signedIn?'Signed in.':'Signed out: use Sign in again.'}`:c.pending?`Pairing with ${c.relay} not finished. Paste the same code again.`:'Not paired.';
+  const status=!c.available?'Unavailable: this computer has no system keychain to protect the relay keys.':c.paired?`Paired with ${c.relay} as ${c.name||'this computer'}. ${c.selected?(state.route?.kind==='sconnect'?`On, but dictation goes to ${state.route.host} while it is chosen in Transcribe with.`:'In use for dictation.'):'Paused.'} ${c.signedIn?'Signed in.':'Signed out: use Sign in again.'}`:c.pending?`Pairing with ${c.relay} not finished. Paste the same code again.`:'Not paired.';
   const known=c.paired||c.pending;
   return `<div class="card"><h2>Cloud relay</h2><p class="muted">Reach your NutType relay host from anywhere, without Tailscale. Audio is sealed end to end: the relay passes only encrypted bytes. A Tailscale speech server in Settings becomes its fallback.</p><p id="cloud-status" role="status">${html(status)}</p>${c.available?`<div class="field"><label for="cloud-code">Pairing code</label><input id="cloud-code" type="password" autocomplete="off" spellcheck="false"><small>Create one with "node src/relay.mjs pair &lt;name&gt;" on the relay host. Pairing opens Google sign-in in your browser.</small></div><div class="toolbar">${button('Pair','cloud-pair')}${known?button('Sign in again','cloud-sign-in'):''}${c.paired?button(c.selected?'Pause cloud relay':'Use cloud relay','cloud-select'):''}${known?button('Forget','cloud-forget','','class="danger"'):''}</div>`:''}</div>`;
 }
@@ -157,7 +157,7 @@ function shortcutCapture(field){
     field.value=value??saved;field.classList.remove('capturing');if(problem)notice(problem,true);
     field.saving=true; // no new capture on this field until its save settles: a later save could land first
     try{if(value&&value!==saved){await call('settings',{settings:{[field.dataset.shortcut]:value},capture:id});state.settings[field.dataset.shortcut]=value;
-        notice(`Shortcut saved: ${pretty(value)}.${state.platform==='linux'?' Restart NutType to use it.':''}`);}
+        notice(`Shortcut saved: ${pretty(value)}.${state.platform==='linux'&&!state.liveShortcuts?' Restart NutType to use it.':''}`);}
       else await call('shortcut-capture',{on:false,id});}
     catch(error){field.value=saved;notice(error.message,true);await call('shortcut-capture',{on:false,id}).catch(()=>{});}
     finally{field.saving=false;}};
@@ -176,33 +176,65 @@ function shortcutCapture(field){
 }
 const toggle=(id,on)=>`<input id="${id}" name="${id}" type="checkbox" class="t3-toggle" form="settings-form" ${on?'checked':''}>`;
 // The route NutType uses now (main's routePlan, the same reading transcribe uses), as words.
+const ROUTE_NAME={cloud:'Cloud relay',server:'Your speech server',local:'This computer'};
 function routeText(r){
   if(!r)return 'This computer';
-  const name={cloud:'Cloud relay',server:'Your speech server',local:'This computer'},then={server:'your Tailscale speech server',local:'this computer'};
+  const then={server:'your Tailscale speech server',local:'this computer'};
+  if(r.kind==='sconnect')return `${r.host} (sconnect) · then this computer`;
   if(r.kind==='cloud')return `Cloud relay · then ${then[r.fallback]}${r.fallback==='server'?' · then this computer':''}`;
   if(r.kind==='server')return 'Your speech server · then this computer';
-  return r.note?`This computer · ${r.note.replace(/\.$/,'').toLowerCase()}`:name.local;
+  return r.note?`This computer · ${r.note.replace(/\.$/,'').toLowerCase()}`:ROUTE_NAME.local;
 }
 const tokenHint=()=>state.speechTokenSet?'Saved for this server. Leave empty to keep.':'Paste the device token from that server.';
 // Token hint, Forget button and route row follow main in place: unsaved edits and the open Advanced section stay.
 function speechView(){if($('route-text'))$('route-text').textContent=routeText(state.route);if(!$('speech-token-hint'))return;$('speech-token-hint').textContent=tokenHint();$('speech-token-forget').innerHTML=state.speechTokenSet?button('Forget token','forget-speech-token'):'';}
 // This computer's listener: off, loopback (own proxy, sconnect) or shared on the tailnet.
 const relayText=()=>state.share?.on?(state.share.listening?'Speech model on this computer, shared with your tailnet.':`Speech model on this computer. Sharing with your tailnet is waiting: ${state.share.error||'starting'}.`):state.relayRunning?`Speech model on this computer. Relay on loopback port ${state.settings.relayPort}.`:'Speech model on this computer. Relay off.';
-// Account row (Windows): built-in sconnect sign-in. Main pushes every state change.
+// Account row (Windows and Linux): built-in sconnect sign-in; only Windows links this computer too. Main pushes every state change.
 function accountView(){
   const el=$('account-text'),a=state.sconnect;if(!el||!a)return;
   const go=(label,action)=>button(label,action,'','class="small"');
   const view={
-    'signed-out':[a.note??'Not signed in. Sign in downloads Cloudflare\'s tunnel program (about 40 MB) once.',go('Sign in','sconnect-sign-in')],
+    'signed-out':[a.note??(a.hosting?'Not signed in. Sign in downloads Cloudflare\'s tunnel program (about 40 MB) once.':'Not signed in. Sign in to transcribe on your other computers.'),go('Sign in','sconnect-sign-in')],
     downloading:['Downloading the tunnel program…',go('Cancel','sconnect-cancel')],
     'signing-in':[a.code?`Confirm code <b>${html(a.code)}</b> in your browser.`:'Starting sign-in…',(a.url?go('Open again','sconnect-open'):'')+go('Cancel','sconnect-cancel')],
     linking:['Linking this computer…',''],starting:['Connecting…',''],
-    running:[`Signed in · ${html(a.label??'')}`,go('Sign out','sconnect-sign-out')],
+    'signed-in':[`Signed in${state.route?.kind==='sconnect'?` · transcribing with ${html(state.route.host)}`:''}`,go('Sign out','sconnect-sign-out')],
+    running:[`Signed in · ${html(a.label??'')}${state.route?.kind==='sconnect'?` · transcribing with ${html(state.route.host)}`:''}`,go('Sign out','sconnect-sign-out')],
     'signing-out':['Signing out…',''],
     error:[html(a.error??'Something went wrong.'),go(a.canSignIn?'Sign in':'Retry',a.canSignIn?'sconnect-sign-in':'sconnect-retry')+go('Sign out','sconnect-sign-out')],
   }[a.state]??['',''];
   const [text,actions]=a.configured?view:['This build has no sign-in.',''];
   el.innerHTML=a.state==='signed-out'&&a.note?html(text):text;$('account-actions').innerHTML=actions;
+}
+// Transcribe with chooser (Windows and Linux sign-in): no computer (named by the route then used, main's route.unpinned: this computer,
+// the cloud relay or the speech server) or one of the account's other computers. The list loads when
+// Settings opens and when sign-in starts; choosing a computer pins it only after NutType there answers (main probes first).
+// Options are rebuilt only when they change, so a main update never closes an open list; the value follows the pin
+// except while a choice is being checked.
+let computers=null,computersSignedIn=false,choosing=false;
+function chooserView(){
+  const box=$('transcribe-with'),a=state.sconnect;if(!box||!a)return;
+  const pin=a.pin,list=[...(computers??[]),...(pin&&!computers?.some(c=>c.id===pin.id)?[pin]:[])];
+  const free=state.route?.unpinned??'local';
+  const options=`<option value="">${free==='local'?ROUTE_NAME.local:`${ROUTE_NAME[free]} (no signed-in computer)`}</option>${list.map(c=>`<option value="${html(c.id)}">${html(c.label)}</option>`).join('')}`;
+  if(box.dataset.options!==options){box.innerHTML=options;box.dataset.options=options;}
+  if(!choosing)box.value=pin?.id??'';
+  box.disabled=$('transcribe-with-refresh').disabled=!a.signedIn||choosing;
+  $('transcribe-with-note').textContent=a.signedIn?a.pinNote??'':'Sign in under Environments, Account, to transcribe on your other computers.';
+}
+async function loadComputers(){
+  computersSignedIn=!!state.sconnect?.signedIn;computers=null;chooserView();
+  if(!$('transcribe-with')||!computersSignedIn)return;
+  $('transcribe-with-note').textContent='Looking for your computers…';
+  try{computers=await api.call('sconnect-computers');chooserView();}catch(error){chooserView();$('transcribe-with-note').textContent=error.message;}
+}
+async function chooseComputer(id){
+  const label=id?computers?.find(c=>c.id===id)?.label??'that computer':'';
+  if(id)notice(`Checking NutType on ${label}…`);choosing=true;chooserView();
+  let done=false;try{await call('sconnect-pin',{id});done=true;}catch{}finally{choosing=false;}
+  await refresh(false);speechView();chooserView();accountView();
+  if(done)notice(`Transcribe with: ${routeText(state.route)}.`); // the route now in use, as the row shows it
 }
 function environmentView(){accountView();if(!$('relay-text'))return;$('relay-text').textContent=relayText();$('relay-badge').textContent=state.relayRunning?'Relay on':'Relay off';}
 // App updates: main owns the state; progress arrives as its own event so the Settings form is never rebuilt.
@@ -236,7 +268,8 @@ function settings(){
     (state.floatingAvailable?row('Floating dictation button','A thin button on the right screen edge. Hover it to dictate, record a meeting or open the scratchpad. Takes effect at once.',`<input id="floatingButton" type="checkbox" class="t3-toggle" ${state.floatingButton?'checked':''}>`,'floatingButton'):'')+
     (state.platform==='linux'?row('Desktop keyboard input','Needed on Linux to type into other apps.',button('Allow desktop keyboard input','linux-input')):''))}
   ${section('Transcription',
-    row('Transcribe with','Where your speech is turned into text. Change it with the speech server below or the cloud relay in Environments.',`<span id="route-text" class="t3-value">${html(routeText(state.route))}</span>`)+
+    row('Transcribe with',`Where your speech is turned into text.${state.sconnect?.available?' Choose one of your computers, or change it with the speech server below or the cloud relay in Environments.':' Change it with the speech server below or the cloud relay in Environments.'}`,`<span id="route-text" class="t3-value">${html(routeText(state.route))}</span>`,state.sconnect?.available?'transcribe-with':'')+
+    (state.sconnect?.available?`<div class="t3-sub toolbar"><select id="transcribe-with"></select>${button('Refresh list','transcribe-with-refresh','','id="transcribe-with-refresh"')}<small id="transcribe-with-note" aria-live="polite"></small></div>`:'')+
     row('Dictation language','Use auto or a code such as en, zh, es, ja. Support depends on the model.',input('language',s.language),'language')+
     row('Hardware','',select('backend',[['auto','Auto · GPU with CPU fallback'],['cpu','CPU'],['vulkan','Vulkan GPU']],s.backend),'backend')+
     row('Models','Choose the speech model; it takes effect at once.','')+`<div class="t3-sub" id="models-card"><div id="models-body"><p class="muted">Loading models…</p></div></div>`+
@@ -264,7 +297,7 @@ function settings(){
   <div class="actions"><button type="submit" form="settings-form" class="primary">Save settings</button></div>
   ${section('Updates',`<div id="update-body"></div>`)}
   ${section('Data',row('Your data travels with you','Backups exclude device tokens and audio files.',`<div class="toolbar">${button('Export preferences','export')}${button('Export with notes/history','export-content')}${button('Restore backup','import')}</div>`))}`;
-  updateView();
+  updateView();loadComputers();
   if(state.loginNote){const note=document.createElement('small');note.className='warning';note.textContent=state.loginNote;$('startup-row').querySelector('.t3-row-text').append(note);}
   for(const field of document.querySelectorAll('[data-shortcut]')){field.onclick=()=>{if(!field.classList.contains('capturing')&&!field.saving)shortcutCapture(field);};field.onkeydown=event=>{if(!event.repeat&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&!event.shiftKey&&['Enter',' '].includes(event.key)&&!field.classList.contains('capturing')&&!field.saving){event.preventDefault();shortcutCapture(field);}};}
   $('settings-form').onsubmit=async event=>{event.preventDefault();
@@ -357,7 +390,7 @@ function pairCard(){
 function environments(){
   $('page').classList.add('settings-like');
   const account=state.sconnect?.available?row('Account','<span id="account-text"></span>','<span id="account-actions" class="toolbar"></span>'):'';
-  $('page').innerHTML=`${section('Environments',account+row('This computer',`<span id="relay-text"></span>`,`<span id="relay-badge" class="t3-badge"></span>`)+row('Transcribe with','Change it with the speech server in Settings or the cloud relay below.',`<span id="route-text" class="t3-value"></span>`))}${cloudCard(state.cloud)}`;
+  $('page').innerHTML=`${section('Environments',account+row('This computer',`<span id="relay-text"></span>`,`<span id="relay-badge" class="t3-badge"></span>`)+row('Transcribe with',`Change it in Settings${state.sconnect?.available?' (your computers or the speech server)':' with the speech server'} or with the cloud relay below.`,`<span id="route-text" class="t3-value"></span>`))}${cloudCard(state.cloud)}`;
   environmentView();speechView();
 }
 // Other ways to connect stays open across redraws (the relay checkbox redraws the page).
@@ -460,6 +493,7 @@ document.addEventListener('click',async event=>{
       case 'mic-test-cancel':{cancelMicTest();micRun++;micTestView(micSample?'done':'idle',micSample?'Stopped.':'Test cancelled.');break;}
       case 'find-models':{const models=await call('llm-models',{url:$('llmUrl').value});$('llm-models').textContent=models.join('\n')||'No models loaded.';if(models[0])$('llmModel').value=models[0];break;}
       case 'sconnect-sign-in':case 'sconnect-cancel':case 'sconnect-sign-out':case 'sconnect-retry':case 'sconnect-open':await call(action);break;
+      case 'transcribe-with-refresh':await loadComputers();break;
       case 'forget-speech-token':await call('speech-token',{token:''});await refresh(false);speechView();notice('Speech server token removed.');break;
       case 'cloud-pair':notice('Finish sign-in in your browser if it opens…');await call('cloud-pair',{code:$('cloud-code').value});await refresh();notice('Cloud relay paired.');break;
       case 'cloud-sign-in':notice('Finish sign-in in your browser…');await call('cloud-sign-in');await refresh();notice('Signed in to cloud relay.');break;
@@ -517,13 +551,13 @@ $('undo-rewrite').onclick=async()=>{try{
 // An invalid Settings field inside closed Advanced: open it so the browser can point at the field instead of refusing silently.
 document.addEventListener('invalid',event=>{const box=event.target.closest?.('details');if(box)box.open=true;},true);
 api.on('navigate',next=>navigate(next));api.on('error',message=>notice(message,true));
-api.on('changed',()=>refresh(!['scratchpad','settings','meetings','sharing','environments','transforms'].includes(page)).then(()=>{speechView();environmentView();if(page==='sharing'){shareCard();if(!state.pairAvailable&&pairView){pairView=null;pairCard();}else if(!pairView)pairCard();}updateView();if($('models-body'))return loadModels();}).catch(()=>{}));
+api.on('changed',()=>refresh(!['scratchpad','settings','meetings','sharing','environments','transforms'].includes(page)).then(()=>{speechView();environmentView();if(!!state.sconnect?.signedIn!==computersSignedIn)loadComputers();else chooserView();if(page==='sharing'){shareCard();if(!state.pairAvailable&&pairView){pairView=null;pairCard();}else if(!pairView)pairCard();}updateView();if($('models-body'))return loadModels();}).catch(()=>{}));
 api.on('update-progress',({bytes})=>$('update-progress')?.setAttribute('value',bytes));
 // Every download end (success, failure or cancel, also one started before a reload) refreshes the Models card.
 api.on('models-changed',()=>{if($('models-body'))loadModels().catch(()=>{});});
 api.on('model-progress',({id,bytes})=>{modelProgress[id]=bytes;const row=[...document.querySelectorAll('[data-model]')].find(node=>node.dataset.model===id);row?.querySelector('progress')?.setAttribute('value',bytes);});
 document.addEventListener('input',event=>{if(event.target.id==='model-search'){modelQuery=event.target.value;drawModelList();}});
-document.addEventListener('change',event=>{if(event.target.id==='floatingButton')call('floating-button',{on:event.target.checked}).catch(()=>{});if(event.target.id==='model-language'){modelLanguage=event.target.value;drawModelList();}if(event.target.id==='model-sort'){modelSort=event.target.value;drawModelList();}});
+document.addEventListener('change',event=>{if(event.target.id==='transcribe-with')chooseComputer(event.target.value);if(event.target.id==='floatingButton')call('floating-button',{on:event.target.checked}).catch(()=>{});if(event.target.id==='model-language'){modelLanguage=event.target.value;drawModelList();}if(event.target.id==='model-sort'){modelSort=event.target.value;drawModelList();}});
 api.on('level',level=>{$('level').value=level;document.body.style.setProperty('--level',level);});
 const applyStatus=value=>{document.body.dataset.phase=value.phase;document.querySelectorAll('[data-action="record-draft"]').forEach(control=>control.disabled=value.phase!=='idle');$('status').textContent=value.message;$('stop').hidden=!['recording','starting'].includes(value.phase);$('cancel').hidden=value.phase==='idle';$('record-top').disabled=value.phase!=='idle';$('paste-latest').disabled=value.phase!=='idle'||!state?.canPaste;$('undo-rewrite').disabled=value.phase!=='idle'||!state?.canUndo;};
 api.on('status',applyStatus);
