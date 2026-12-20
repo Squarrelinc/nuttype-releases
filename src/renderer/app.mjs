@@ -2,6 +2,7 @@ import { beginCapture, endCapture, startMicTest, finishMicTest, cancelMicTest, p
 import { pickMicrophone } from '../core/microphones.mjs';
 import { meetingControl } from './meeting-control.mjs';
 import { rowState, latestOnly } from './model-row.mjs';
+import { modifierOf, keyOf, accelerator } from './shortcut.mjs';
 const api=window.nuttype,$=id=>document.getElementById(id);
 const icons={home:'M4 11l8-7 8 7v9h-5v-6H9v6H4z',history:'M12 7v5l3 2M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9z',dictionary:'M5 5a2 2 0 0 1 2-2h11v15H7a2 2 0 0 0-2 2zM5 20a2 2 0 0 0 2 1h11',snippets:'M9 8l-4 4 4 4M15 8l4 4-4 4',styles:'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4',transforms:'M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M18 6l-2.5 2.5M8.5 15.5L6 18',scratchpad:'M4 20h4L19 9l-4-4L4 16zM14 6l4 4',meetings:'M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 20a6 6 0 0 1 12 0M16 5.5a3 3 0 0 1 0 5.5M17 14a5 5 0 0 1 4 6',insights:'M5 20v-9M12 20V4M19 20v-6',environments:'M3 5h18v11H3zM8 20h8M12 16v4',sharing:'M8 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM11 18h2',settings:'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 13.5l1.6 1.2-2 3.4-1.9-.7a7 7 0 0 1-2.1 1.2L14.7 21h-4l-.3-2.4a7 7 0 0 1-2.1-1.2l-1.9.7-2-3.4 1.6-1.2a7 7 0 0 1 0-3L4.4 9.3l2-3.4 1.9.7a7 7 0 0 1 2.1-1.2L10.7 3h4l.3 2.4a7 7 0 0 1 2.1 1.2l1.9-.7 2 3.4-1.6 1.2a7 7 0 0 1 0 3z'};
 const icon=id=>`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[id]}"/></svg>`;
@@ -146,6 +147,33 @@ const row=(title,desc,control,forId='',extra='')=>`<div class="t3-row"${extra}><
 const section=(title,body,id='')=>`<section class="t3-section"${id?` id="${id}"`:''}><h2>${title}</h2><div class="t3-card">${body}</div></section>`;
 // Fields join #settings-form by attribute: the page holds other inputs (model search, mic add) that must not submit it.
 const input=(id,value='',type='text')=>type==='textarea'?`<textarea id="${id}" name="${id}" form="settings-form">${html(value)}</textarea>`:`<input id="${id}" name="${id}" type="${type}" value="${html(value)}" form="settings-form">`;
+// Shortcut fields are read-only: click, press the keys, and the new shortcut saves and binds at once.
+const shortcutField=(id,value)=>`<input id="${id}" type="text" readonly class="shortcut-field" data-shortcut="${id}" value="${html(value)}" aria-describedby="${id}-help"><small id="${id}-help" class="muted">Click, then press the new keys. Esc cancels.</small>`;
+let captureSeq=0;
+function shortcutCapture(field){
+  const id=++captureSeq,saved=field.value,held=new Set();let done=false;
+  const pretty=value=>value.replaceAll('Control','Ctrl').replaceAll('Super','Win').replaceAll('+',' + ');
+  const finish=async(value,problem)=>{if(done)return;done=true;field.removeEventListener('keydown',down,true);field.removeEventListener('keyup',up,true);field.removeEventListener('blur',stop);
+    field.value=value??saved;field.classList.remove('capturing');if(problem)notice(problem,true);
+    field.saving=true; // no new capture on this field until its save settles: a later save could land first
+    try{if(value&&value!==saved){await call('settings',{settings:{[field.dataset.shortcut]:value},capture:id});state.settings[field.dataset.shortcut]=value;
+        notice(`Shortcut saved: ${pretty(value)}.${state.platform==='linux'?' Restart NutType to use it.':''}`);}
+      else await call('shortcut-capture',{on:false,id});}
+    catch(error){field.value=saved;notice(error.message,true);await call('shortcut-capture',{on:false,id}).catch(()=>{});}
+    finally{field.saving=false;}};
+  // Esc always cancels. Any key that cannot be a shortcut cancels too, so nothing half-pressed is ever saved.
+  const down=event=>{event.preventDefault();event.stopPropagation();if(event.repeat)return;
+    if(event.code==='Escape'){finish();return;}
+    const modifier=modifierOf(event.code);if(modifier){held.add(modifier);field.value=accelerator(held)??`${[...held].join('+')}+…`;return;}
+    const key=keyOf(event.code,event.key);if(!key){finish(undefined,'Use letters, numbers, F1-F24 or Space. Nothing changed.');return;}
+    const value=accelerator(held,key);finish(value??undefined,value?undefined:'Hold Ctrl, Alt or Win with the key. Nothing changed.');};
+  // Modifier-only shortcut (such as Ctrl + Win): saved when the first held modifier is released.
+  const up=event=>{event.preventDefault();event.stopPropagation();if(modifierOf(event.code)&&held.size){const value=accelerator(held);if(value)finish(value);else{held.clear();field.value='Press keys…';}}};
+  const stop=()=>finish();
+  field.classList.add('capturing');field.value='Press keys…';notice('');
+  field.addEventListener('keydown',down,true);field.addEventListener('keyup',up,true);field.addEventListener('blur',stop);
+  call('shortcut-capture',{on:true,id}).catch(error=>{notice(error.message,true);finish();});
+}
 const toggle=(id,on)=>`<input id="${id}" name="${id}" type="checkbox" class="t3-toggle" form="settings-form" ${on?'checked':''}>`;
 // The route NutType uses now (main's routePlan, the same reading transcribe uses), as words.
 function routeText(r){
@@ -200,11 +228,12 @@ function settings(){
   $('page').innerHTML=`<form id="settings-form"></form>${section('Input',
     row('Microphone','Voice input uses the first connected microphone in this list.','')+`<div class="t3-sub" id="mic-card"><div id="mic-list"><p class="muted">Loading microphones…</p></div></div>`+
     row('Test microphone','Record ten seconds and play it back. The audio stays on this computer.',`<div class="toolbar">${button('Record test','mic-test','','class="primary"')}${button('Stop','mic-test-stop','','disabled')}${button('Play test','mic-test-play','','disabled')}${button('Cancel','mic-test-cancel','','disabled')}<meter id="mic-test-level" min="0" max="1" value="0" aria-label="Test input level"></meter></div>`)+`<p id="mic-test-state" class="t3-sub muted" aria-live="polite"></p>`+
-    row('Push to talk','Hold to talk. Double-tap to keep listening.',input('dictationShortcut',s.dictationShortcut),'dictationShortcut')+
-    row('Hands-free toggle','Starts and stops hands-free dictation.',input('toggleShortcut',s.toggleShortcut),'toggleShortcut')+
-    row('Spoken edit command','Edit text by saying what to change.',input('commandShortcut',s.commandShortcut),'commandShortcut')+
-    row('Polish selected text','Rewrite the selection with your style.',input('polishShortcut',s.polishShortcut),'polishShortcut')+
-    row('Scratchpad','Open the scratchpad.',input('scratchpadShortcut',s.scratchpadShortcut),'scratchpadShortcut')+
+    row('Push to talk','Hold to talk. Double-tap to keep listening.',shortcutField('dictationShortcut',s.dictationShortcut),'dictationShortcut')+
+    row('Hands-free toggle','Starts and stops hands-free dictation.',shortcutField('toggleShortcut',s.toggleShortcut),'toggleShortcut')+
+    row('Spoken edit command','Edit text by saying what to change.',shortcutField('commandShortcut',s.commandShortcut),'commandShortcut')+
+    row('Polish selected text','Rewrite the selection with your style.',shortcutField('polishShortcut',s.polishShortcut),'polishShortcut')+
+    row('Scratchpad','Open the scratchpad.',shortcutField('scratchpadShortcut',s.scratchpadShortcut),'scratchpadShortcut')+
+    (state.floatingAvailable?row('Floating dictation button','A thin button on the right screen edge. Hover it to dictate, record a meeting or open the scratchpad. Takes effect at once.',`<input id="floatingButton" type="checkbox" class="t3-toggle" ${state.floatingButton?'checked':''}>`,'floatingButton'):'')+
     (state.platform==='linux'?row('Desktop keyboard input','Needed on Linux to type into other apps.',button('Allow desktop keyboard input','linux-input')):''))}
   ${section('Transcription',
     row('Transcribe with','Where your speech is turned into text. Change it with the speech server below or the cloud relay in Environments.',`<span id="route-text" class="t3-value">${html(routeText(state.route))}</span>`)+
@@ -237,6 +266,7 @@ function settings(){
   ${section('Data',row('Your data travels with you','Backups exclude device tokens and audio files.',`<div class="toolbar">${button('Export preferences','export')}${button('Export with notes/history','export-content')}${button('Restore backup','import')}</div>`))}`;
   updateView();
   if(state.loginNote){const note=document.createElement('small');note.className='warning';note.textContent=state.loginNote;$('startup-row').querySelector('.t3-row-text').append(note);}
+  for(const field of document.querySelectorAll('[data-shortcut]')){field.onclick=()=>{if(!field.classList.contains('capturing')&&!field.saving)shortcutCapture(field);};field.onkeydown=event=>{if(!event.repeat&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&!event.shiftKey&&['Enter',' '].includes(event.key)&&!field.classList.contains('capturing')&&!field.saving){event.preventDefault();shortcutCapture(field);}};}
   $('settings-form').onsubmit=async event=>{event.preventDefault();
     // Blank or partial retention would become 0 days and prune history: refuse it before anything is saved.
     if(!/^\d+$/.test($('historyDays').value.trim())){notice('History retention needs a whole number of days.',true);$('historyDays').focus();return;}const data=new FormData(event.currentTarget),next={},checks=['autoPaste','context','retainAudio','startup','learnCorrections'];for(const[key,value]of data){if(key==='historyDays')next[key]=Number(value);else if(key==='excludedApps')next[key]=value.split('\n').map(x=>x.trim()).filter(Boolean);else if(!checks.includes(key))next[key]=value;}for(const key of checks)next[key]=$(key).checked;const speechToken=next.speechToken;delete next.speechToken;await call('settings',{settings:next});if(speechToken)await call('speech-token',{token:speechToken});await refresh(false);
@@ -493,7 +523,7 @@ api.on('update-progress',({bytes})=>$('update-progress')?.setAttribute('value',b
 api.on('models-changed',()=>{if($('models-body'))loadModels().catch(()=>{});});
 api.on('model-progress',({id,bytes})=>{modelProgress[id]=bytes;const row=[...document.querySelectorAll('[data-model]')].find(node=>node.dataset.model===id);row?.querySelector('progress')?.setAttribute('value',bytes);});
 document.addEventListener('input',event=>{if(event.target.id==='model-search'){modelQuery=event.target.value;drawModelList();}});
-document.addEventListener('change',event=>{if(event.target.id==='model-language'){modelLanguage=event.target.value;drawModelList();}if(event.target.id==='model-sort'){modelSort=event.target.value;drawModelList();}});
+document.addEventListener('change',event=>{if(event.target.id==='floatingButton')call('floating-button',{on:event.target.checked}).catch(()=>{});if(event.target.id==='model-language'){modelLanguage=event.target.value;drawModelList();}if(event.target.id==='model-sort'){modelSort=event.target.value;drawModelList();}});
 api.on('level',level=>{$('level').value=level;document.body.style.setProperty('--level',level);});
 const applyStatus=value=>{document.body.dataset.phase=value.phase;document.querySelectorAll('[data-action="record-draft"]').forEach(control=>control.disabled=value.phase!=='idle');$('status').textContent=value.message;$('stop').hidden=!['recording','starting'].includes(value.phase);$('cancel').hidden=value.phase==='idle';$('record-top').disabled=value.phase!=='idle';$('paste-latest').disabled=value.phase!=='idle'||!state?.canPaste;$('undo-rewrite').disabled=value.phase!=='idle'||!state?.canUndo;};
 api.on('status',applyStatus);

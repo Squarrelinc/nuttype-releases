@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { Store, validateSettings, validateState, boundedString } from './core/store.mjs';
+import { overlapping } from './renderer/shortcut.mjs';
 import { validatePriority, priorityOf, legacyMicrophone } from './core/microphones.mjs';
 import { Speech, discoverModels } from './core/speech.mjs';
 import { ModelStore } from './core/models.mjs';
@@ -27,12 +28,12 @@ import { CLOUD_FILE, parsePairingCode, checkStorage, readCloud, writeCloud, newP
 
 const root=path.dirname(fileURLToPath(import.meta.url));
 const appIcon=path.join(root,'icon.png');
-const renderer=path.join(root,'renderer/index.html'), overlayFile=path.join(root,'renderer/overlay.html');
+const renderer=path.join(root,'renderer/index.html'), overlayFile=path.join(root,'renderer/overlay.html'),floatingFile=path.join(root,'renderer/floating.html');
 const testMode=process.env.NUTTYPE_TEST==='1';
 if(process.env.NUTTYPE_DATA_DIR)app.setPath('userData',path.resolve(process.env.NUTTYPE_DATA_DIR));
 app.setName('NutType');app.setAppUserModelId('com.squarrel.nuttype');
 if(process.platform==='linux')app.setDesktopName('com.squarrel.nuttype.desktop');
-let hub,overlay,tray,desktop,store,models,modelDownload,modelDownloadId,consent,relayHost,shareConsent,service,loginNote='';
+let hub,overlay,floating,tray,desktop,store,models,modelDownload,modelDownloadId,consent,relayHost,shareConsent,service,loginNote='';
 // Share with my devices runs the user's Tailscale CLI. Tests point it at a fake script run by NutType's own Node.
 const tailscaleRun=(()=>{
   if(testMode&&process.env.NUTTYPE_TEST_TAILSCALE)return runner({command:process.execPath,prefix:[process.env.NUTTYPE_TEST_TAILSCALE],env:{...process.env,ELECTRON_RUN_AS_NODE:'1'}});
@@ -57,10 +58,10 @@ const busyError=message=>Object.assign(new Error(message),{busy:true});
 // Managed model files are verified before the worker opens them (src/core/models.mjs).
 const speech=new Speech({verify:file=>models?.verify(file)});
 let status={phase:'idle',message:'Ready when you are.'},recording,operation,meeting;
-let meetingWarned,sequence=0,lastDictation,lastTransform,pushStarted=0,releaseTimer,stopPending=false,correctionTimer;
+let meetingWarned,sequence=0,lastDictation,lastTransform,pushStarted=0,releaseTimer,stopPending=false,correctionTimer,dockHold;
 const dataRoot=()=>app.getPath('userData');
 const audioRoot=()=>path.join(dataRoot(),'audio');
-const send=(channel,data)=>{for(const window of [hub,overlay])if(window&&!window.isDestroyed())window.webContents.send(channel,data);};
+const send=(channel,data)=>{for(const window of [hub,overlay,floating])if(window&&!window.isDestroyed())window.webContents.send(channel,data);};
 // Quit waits for the connector: nothing may leave idle then, even work that awaited before starting (it would veto quit).
 const setStatus=(phase,message)=>{if(phase!=='idle'&&(sconnect?.quitting||updateQuitting))throw new Error('NutType is quitting.');status={phase,message};send('nuttype:status',status);};
 const broadcast=()=>send('nuttype:changed',{});
@@ -74,7 +75,24 @@ function modelsState(){
   return {error,current:settings.modelPath,downloading:modelDownloadId,tier:settings.backend==='cpu'?'cpu':'accelerated',language:settings.language,roles:models.data.roles,
     models:models.models.map(model=>({...model,installed:installed.has(model.id),damaged:damaged.has(model.id),t3:!installed.has(model.id)&&!damaged.has(model.id)&&t3.has(model.id),selected:samePath(settings.modelPath,path.join(folder,model.filename))}))};
 }
-const bindings=()=>({dictate:store.state.settings.dictationShortcut,toggle:store.state.settings.toggleShortcut,command:store.state.settings.commandShortcut,polish:store.state.settings.polishShortcut,scratchpad:store.state.settings.scratchpadShortcut,cancel:'Escape'});
+const bindingsOf=s=>({dictate:s.dictationShortcut,toggle:s.toggleShortcut,command:s.commandShortcut,polish:s.polishShortcut,scratchpad:s.scratchpadShortcut,cancel:'Escape'});
+const bindings=()=>bindingsOf(store.state.settings);
+// Overlap is checked only when a shortcut changes: an older saved pair must not block unrelated settings.
+function checkShortcuts(settings,previous){
+  const shortcuts=SHORTCUT_KEYS.map(key=>settings[key]);
+  if(shortcuts.some(s=>!s.includes('+')||s.length>100))throw new Error('Choose shortcuts with a modifier and key.');
+  // Only pairs with a changed shortcut count, so one older overlapping pair never blocks repairing another.
+  const changed=SHORTCUT_KEYS.filter(key=>settings[key]!==previous[key]);
+  if(changed.some(key=>SHORTCUT_KEYS.some(other=>other!==key&&overlapping([settings[key],settings[other]]))))throw new Error('Each shortcut needs its own keys: one shortcut cannot hold all the keys of another.');
+}
+const SHORTCUT_KEYS=['dictationShortcut','toggleShortcut','commandShortcut','polishShortcut','scratchpadShortcut'];
+// Press-to-set: while Settings listens for a new shortcut, Windows binds nothing and shortcut() starts nothing (Linux portals keep theirs).
+let shortcutCapture=false,captureId,bindChain=Promise.resolve();
+// Windows binds run one at a time; each reads the wanted set when it runs, so the last one always matches capture and saved settings.
+const bindQueued=get=>{const run=bindChain.then(()=>desktop.bind(get()));bindChain=run.catch(()=>{});return run;};
+const rebind=()=>desktop&&process.platform==='win32'?bindQueued(()=>shortcutCapture?{}:bindings()):Promise.resolve();
+// Capture left open (hub hidden, blurred, reloaded or crashed mid-press) must not leave every shortcut unbound.
+const endCapture=()=>{if(shortcutCapture){shortcutCapture=false;rebind().catch(error=>send('nuttype:error',error.message));}};
 // Speech-server token lives outside nuttype.json: exports, backups and renderer never see it. Bound to one server origin.
 const tokenFile=()=>path.join(dataRoot(),'speech-token');
 function speechCredential(){try{const value=JSON.parse(fs.readFileSync(tokenFile(),'utf8'));return typeof value?.origin==='string'&&typeof value?.token==='string'?value:null;}catch{return null;}}
@@ -98,8 +116,15 @@ const transcribe=(audio,vocabulary,signal)=>{
   const cloud=cloudSelected();
   return transcribeAudio({settings:store.state.settings,credential:speechCredential(),local:payload=>speech.request('transcribe',payload),audio,vocabulary,signal,cloud:cloud?options=>cloudTranscribe({cloud,...options,onSignIn:cloudSignedOut}):undefined});
 };
-function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?.status()??null,route:(({kind,fallback,note})=>({kind,fallback,note}))(routePlan({settings:store.state.settings,credential:speechCredential(),cloud:!!cloudSelected()})),update:updater?.state(),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
+function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),floatingAvailable:!!floating,loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?.status()??null,route:(({kind,fallback,note})=>({kind,fallback,note}))(routePlan({settings:store.state.settings,credential:speechCredential(),cloud:!!cloudSelected()})),update:updater?.state(),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
 function showHub(page){hub.show();hub.focus();if(page)hub.webContents.send('nuttype:navigate',page);}
+// Edge dock: a thin pill on the primary work area's right edge, the open stack while hovered.
+function placeFloating(open=false){if(!floating||floating.isDestroyed())return;const area=screen.getPrimaryDisplay().workArea,[width,height]=open?[240,140]:[6,48];floating.setBounds({x:area.x+area.width-width,y:Math.round(area.y+(area.height-height)/2),width,height});}
+// A dock release stops only the recording its press started: a cancel or any new start changes sequence.
+// shortcut() reaches startRecording's ++sequence synchronously, so press reads its id at once.
+// A dock release stops its own recording directly: the keyboard path would arm the double-tap timer.
+function releaseDock(){const id=dockHold;dockHold=undefined;if(id!==undefined&&id===sequence)stopRecording();}
+function applyFloating(){if(!floating||floating.isDestroyed())return;if(!store.state.floatingButton){floating.hide();return;}placeFloating();floating.showInactive();floating.setAlwaysOnTop(true,'floating');}
 function showOverlay(){if(overlay&&!overlay.isDestroyed()){overlay.showInactive();overlay.setAlwaysOnTop(true,'floating');}}
 function audioPath(name){if(typeof name!=='string'||!/^[-a-zA-Z0-9_.]+\.(wav|f32)$/.test(name))throw new Error('Invalid recording reference.');return path.join(audioRoot(),name);}
 function persistAudio(samples,suffix='wav'){fs.mkdirSync(audioRoot(),{recursive:true,mode:0o700});const name=`${randomUUID()}.${suffix}`;fs.writeFileSync(audioPath(name),suffix==='wav'?wav(samples):Buffer.from(samples.buffer,samples.byteOffset,samples.byteLength),{mode:0o600});return name;}
@@ -226,15 +251,18 @@ async function transformSelected(id,explicitText){
   }finally{operation=undefined;if(status.phase==='rewriting')setStatus('idle','Ready.');broadcast();}
 }
 
+// A quick push-to-talk release stops after 250 ms (a second press latches hands-free); that stop is for its own recording only.
 function shortcut(action,pressed){
   if(sconnect?.quitting)return; // quit waits for the connector: start nothing that could veto it
-  if(!pressed){if(action==='dictate'&&!recording?.handsFree){if(Date.now()-pushStarted<200)releaseTimer=setTimeout(stopRecording,250);else stopRecording();}return;}
+  if(pressed&&shortcutCapture)return; // Settings is listening for a new shortcut
+  if(!pressed){if(action==='dictate'&&!recording?.handsFree){if(Date.now()-pushStarted<200){const id=sequence;releaseTimer=setTimeout(()=>{releaseTimer=undefined;if(id===sequence)stopRecording();},250);}else stopRecording();}return;}
   const attempt=async()=>{
     if(action==='cancel'){if(status.phase!=='idle')await cancel();return;}
     if(action==='scratchpad'){showHub('scratchpad');return;}
     if(action==='dictate'){if(releaseTimer&&Date.now()-pushStarted<450&&recording){clearTimeout(releaseTimer);releaseTimer=undefined;recording.handsFree=true;setStatus('recording','Hands-free. Press toggle shortcut or Stop to finish.');return;}pushStarted=Date.now();await startRecording();return;}
-    if(action==='toggle'){if(recording)stopRecording();else await startRecording();return;}
-    if(action==='command'){if(recording)stopRecording();else await startRecording({mode:'command'});return;}
+    // Starting (context lookup pending) has no recording yet: stop once capture is ready, never start a second.
+    if(action==='toggle'){if(recording||status.phase==='starting')stopRecording();else await startRecording();return;}
+    if(action==='command'){if(recording||status.phase==='starting')stopRecording();else await startRecording({mode:'command'});return;}
     if(action==='polish')await transformSelected('polish');
   };
   attempt().catch(error=>{if(!error.busy)setStatus('idle',error.message);send('nuttype:error',error.message);});
@@ -263,13 +291,19 @@ async function invoke(action,input={}){
     case 'capture-result':return finishRecording(input);
     case 'capture-level':if(typeof input.level==='number')send('nuttype:level',Math.min(1,Math.max(0,input.level)));return true;
     case 'navigate':showHub(boundedString(input.page,'Page',30));return true;
+    // Each capture carries the renderer's id: an end or a save from an older capture never ends a newer one.
+    case 'shortcut-capture':{const on=input.on===true;if(on)captureId=input.id;else if(input.id!==captureId)return true;if(on===shortcutCapture)return true;shortcutCapture=on;await rebind();return true;}
     case 'settings':{
+      // Windows binds a changed shortcut set before saving: a key the helper refuses keeps the old shortcuts, saved and bound.
+      // The bind is awaited first, so the save below reads the newest settings and cannot undo a change made meanwhile.
+      if(desktop&&process.platform==='win32'&&SHORTCUT_KEYS.some(key=>Object.hasOwn(input.settings??{},key)&&input.settings[key]!==store.state.settings[key])){
+        const probe=validateSettings(input.settings,store.state.settings);checkShortcuts(probe,store.state.settings);await bindQueued(()=>bindingsOf(probe));}
       const previousSettings=store.state.settings;
       if(input.settings?.llmUrl)localEndpoint(input.settings.llmUrl);
       if(input.settings?.speechServer)localEndpoint(input.settings.speechServer);
       const settings=validateSettings(input.settings,store.state.settings);
-      const shortcuts=['dictationShortcut','toggleShortcut','commandShortcut','polishShortcut','scratchpadShortcut'].map(key=>settings[key]);
-      if(new Set(shortcuts).size!==shortcuts.length||shortcuts.some(s=>!s.includes('+')||s.length>100))throw new Error('Choose unique shortcuts with a modifier and key.');
+      checkShortcuts(settings,previousSettings);
+      const changedShortcuts=SHORTCUT_KEYS.some(key=>settings[key]!==previousSettings[key]);
       // Only model paths this save sends are checked: a saved model that later moved must not block unrelated settings.
       for(const key of ['modelPath','diarizationModelPath']){const file=settings[key];if(Object.hasOwn(input.settings??{},key)&&file&&!isModelFile(file))throw new Error('Choose an existing GGUF model file.');}
       relayHost.beforeSettings(previousSettings,settings);
@@ -277,7 +311,10 @@ async function invoke(action,input={}){
       store.update(s=>{s.settings=settings;if(settings.microphone!==previousSettings.microphone)delete s.microphonePriority;});nativeTheme.themeSource=settings.theme;
       if(originOf(settings.speechServer)!==originOf(previousSettings.speechServer))fs.rmSync(tokenFile(),{force:true});
       if(!testMode&&settings.startup!==previousSettings.startup){app.setLoginItemSettings({openAtLogin:settings.startup,...loginItem});loginNote='';}
-      if(desktop&&['dictationShortcut','toggleShortcut','commandShortcut','polishShortcut','scratchpadShortcut'].some(key=>settings[key]!==previousSettings[key])){try{await desktop.bind(bindings());}catch(error){send('nuttype:error',error.message);}}
+      // Saved: capture is over. Windows binds the saved set (again, if a blur rebound the old one meanwhile). Linux portals bind at start only.
+      // A capture's own save ends it; a capture started while this save awaited keeps its unbind.
+      const ended=shortcutCapture&&input.capture!==undefined&&input.capture===captureId;if(ended)shortcutCapture=false;
+      if(desktop&&(changedShortcuts||ended)){if(process.platform==='win32')await rebind();else if(changedShortcuts)try{await desktop.bind(bindings());}catch(error){send('nuttype:error',error.message);}}
       await relayHost.transition();prune();broadcast();return publicState();
     }
     case 'mic-priority':{const order=validatePriority(input.order);store.update(s=>{s.microphonePriority=order;s.settings.microphone=legacyMicrophone(order);});broadcast();return priorityOf(store.state);}
@@ -363,6 +400,12 @@ async function invoke(action,input={}){
       try{await new Promise((resolve,reject)=>{const child=spawn(next.command,next.args,next.options);child.once('spawn',()=>{child.unref();resolve();});child.once('error',reject);});}
       catch(error){updateQuitting=false;service.release();throw new Error(`The update helper could not start (${error.message}).`);}
       app.isQuitting=true;app.quit();return true;}
+    case 'floating':{
+      const acts={expand:()=>placeFloating(true),collapse:()=>placeFloating(),toggle:()=>shortcut('toggle',true),press:()=>{if(status.phase!=='idle')return; // a dock hold only starts a new recording, never latches one in progress hands-free
+const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequence:undefined;},release:releaseDock};
+      if(!Object.hasOwn(acts,input.act))throw new Error('Invalid request.');acts[input.act]();return true;
+    }
+    case 'floating-button':if(typeof input.on!=='boolean')throw new Error('Invalid request.');store.update(s=>{s.floatingButton=input.on;});applyFloating();broadcast();return true;
     case 'test-shortcut':if(!testMode)throw new Error('Unsupported action.');shortcut(input.action,true);return true;
     case 'models-catalog':return modelsState();
     case 'model-download':{
@@ -472,7 +515,7 @@ async function invoke(action,input={}){
       delete imported.microphonePriority;imported.settings.microphone=store.state.settings.microphone;if(store.state.microphonePriority)imported.microphonePriority=store.state.microphonePriority;
       const answer=await dialog.showMessageBox(hub,{type:'question',buttons:['Cancel','Replace app data'],defaultId:0,cancelId:0,message:'Replace NutType data with this backup?',detail:'Current data remains in local backup. Device pairings are not imported.'});if(answer.response!==1)return false;
       if(meeting)throw new Error('Stop the meeting before replacing app data.');
-      await relayHost.replaceData(()=>store.save(imported));
+      await relayHost.replaceData(()=>store.save(imported));applyFloating();
       broadcast();return publicState();
     }
     case 'clear-history':{const files=store.state.history.map(x=>x.audioFile);store.update(s=>{s.history=[];});store.redactBackup();for(const name of files)removeAudio(name);broadcast();return true;}
@@ -546,17 +589,26 @@ function createWindows(){
   hub=new BrowserWindow({width:1180,height:820,minWidth:920,minHeight:640,title:'NutType',icon:appIcon,backgroundColor:'#f7f8f9',show:!testMode&&!startHidden,webPreferences});
   overlay=new BrowserWindow({width:680,height:112,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,webPreferences});
   overlay.setPosition(Math.round((requireScreen().width-680)/2),requireScreen().height-160);
-  for(const win of [hub,overlay]){
+  // Wayland has no reliable always-on-top: no dock there (forced X11 and headless runs keep it).
+  const wayland=process.platform==='linux'&&!['x11','headless'].includes(app.commandLine.getSwitchValue('ozone-platform'))&&(process.env.XDG_SESSION_TYPE==='wayland'||!!process.env.WAYLAND_DISPLAY);
+  // Never focusable: the app the user types in keeps focus, so dictation pastes there.
+  if(!wayland)floating=new BrowserWindow({width:6,height:48,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,hasShadow:false,webPreferences});
+  for(const win of [hub,overlay,floating].filter(Boolean)){
     win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
-    win.webContents.on('will-navigate',(event,url)=>{if(![pathToFileURL(renderer).href,pathToFileURL(overlayFile).href].includes(url))event.preventDefault();});
+    win.webContents.on('will-navigate',(event,url)=>{if(![pathToFileURL(renderer).href,pathToFileURL(overlayFile).href,pathToFileURL(floatingFile).href].includes(url))event.preventDefault();});
   }
   hub.on('close',event=>{if(!app.isQuitting){event.preventDefault();hub.hide();}});
   // A hidden hub keeps no microphone test or playback.
   hub.on('hide',()=>hub.webContents.send('nuttype:capture',{action:'release'}));
+  hub.on('blur',endCapture);hub.on('hide',endCapture);hub.webContents.on('render-process-gone',endCapture);
+  hub.webContents.on('did-start-navigation',details=>{if(details.isMainFrame&&!details.isSameDocument)endCapture();});
   // Dictation capture lives in the hub page. Reload or crash before its audio arrives loses it: cancel, never wait.
   const lostCapture=()=>{if(recording&&!operation)dropCapture('Cancelled.');};
   hub.webContents.on('did-start-navigation',details=>{if(details.isMainFrame&&!details.isSameDocument)lostCapture();});hub.webContents.on('render-process-gone',lostCapture);
-  hub.loadFile(renderer);overlay.loadFile(overlayFile);
+  // A dock renderer that dies mid-hold can never send its release: main releases it.
+  for(const event of ['render-process-gone','destroyed'])floating?.webContents.on(event,releaseDock);
+  hub.loadFile(renderer);overlay.loadFile(overlayFile);floating?.loadFile(floatingFile);applyFloating();
+  for(const event of ['display-added','display-removed','display-metrics-changed'])screen.on(event,()=>placeFloating());
 }
 import { screen } from 'electron';
 function requireScreen(){return screen.getPrimaryDisplay().workAreaSize;}
@@ -594,7 +646,7 @@ else{
     },{useSystemPicker:true});
     createWindows();
     ipcMain.handle('nuttype:invoke',async(event,action,input)=>{
-      const valid=[pathToFileURL(renderer).href,pathToFileURL(overlayFile).href];
+      const valid=[pathToFileURL(renderer).href,pathToFileURL(overlayFile).href,pathToFileURL(floatingFile).href];
       if(!valid.includes(event.senderFrame?.url)||event.senderFrame!==event.sender.mainFrame)throw new Error('Untrusted caller.');
       // Once an update is restarting, no new meeting or model work starts; until then the update waits for it.
       if(updateQuitting&&(AI_WORK.has(action)||action==='meeting-create'||action==='model-download'))throw new Error('NutType is restarting to update.');

@@ -247,3 +247,5 @@ article.card .actions{justify-content:flex-start;margin-top:12px}
 .settings-like .t3-toggle:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .settings-like details.card>summary{cursor:pointer;font-weight:600;font-size:15px;margin-bottom:10px}
 @media (max-width:720px){.settings-like .t3-row{flex-direction:column;align-items:stretch}.settings-like .t3-row-control{justify-content:flex-start}}
+.shortcut-field{cursor:pointer;caret-color:transparent;min-width:12em}
+.shortcut-field.capturing{outline:2px solid var(--ink);outline-offset:1px}

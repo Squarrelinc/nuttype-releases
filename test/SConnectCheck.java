@@ -79,7 +79,9 @@ public final class SConnectCheck {
 
   static SConnect.Config cfg;
   static TestKey key;
-  static SConnect.Worker worker(Mem store) { return new SConnect.Worker(new SConnect(cfg, key, store, System::currentTimeMillis)); }
+  static SConnect.Worker worker(Mem store) { return worker(store, 0); }
+  /** skewMs: this app's clock runs ahead, so a token nears expiry without the check sleeping. */
+  static SConnect.Worker worker(Mem store, long skewMs) { return new SConnect.Worker(new SConnect(cfg, key, store, () -> System.currentTimeMillis() + skewMs)); }
   static void signIn(SConnect.Worker w) throws Exception {
     SConnect.Login l = w.run((s, stop) -> s.startLogin(stop), null);
     for (int i = 0; i < 5; i++) if (w.run((s, stop) -> s.pollLogin(l, stop), null)) return;
@@ -315,15 +317,14 @@ public final class SConnectCheck {
     ctl("{\"expiresIn\":301}");
     // Each check restarts the app over the store: the pin probe's sessions are memory only, so the request needs Clerk.
     Mem s4 = new Mem(); signIn(worker(s4)); { SConnect.Worker p4 = worker(s4); pin(p4); }
-    SConnect.Worker w4 = worker(s4);
-    Thread.sleep(1200);
+    // A minute on: inside the margin. A 1.2 s sleep against a 1 s margin failed once in CI.
+    SConnect.Worker w4 = worker(s4, 60_000);
     long refreshes = n("refresh");
     String oldStore = s4.json;
     check(get(w4).status == 200 && n("refresh") == refreshes + 1 && !s4.json.equals(oldStore), "refresh near expiry");
     for (String mode : new String[] {"invalid_grant", "nosub", "othersub"}) {
       Mem s5 = new Mem(); ctl("{\"refresh\":\"ok\"}"); SConnect.Worker p5 = worker(s5); signIn(p5); pin(p5);
-      SConnect.Worker w5 = worker(s5);
-      Thread.sleep(1200);
+      SConnect.Worker w5 = worker(s5, 60_000);
       ctl("{\"refresh\":\"" + mode + "\"}");
       check(error(() -> get(w5)).contains("Sign in again") && !w5.status().signedIn && s5.json.isEmpty(), "refresh " + mode + " signs out");
     }

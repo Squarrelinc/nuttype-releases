@@ -14,6 +14,8 @@ export const defaults = () => ({
     styles: { personal: 'casual', work: 'formal', email: 'formal', other: 'formal' },
     appStyles: {}, excludedApps: [], relayEnabled: false, relayPort: 8754,
   },
+  // Top level, not in settings: v0.1.15 refuses unknown settings, and a rollback must still read this file.
+  floatingButton: true,
   dictionary: [], snippets: [], history: [], notes: [], meetings: [], calendar: [],
   transforms: [
     { id: 'polish', name: 'Polish', prompt: 'Improve clarity and grammar. Keep meaning, facts, names and tone. Return only rewritten text.' },
@@ -63,6 +65,7 @@ export function validateState(value) {
   const base = defaults();
   const state = { ...base, ...value, settings: validateSettings(value.settings ?? {}, base.settings) };
   if (state.microphonePriority !== undefined) state.microphonePriority = validatePriority(state.microphonePriority);
+  if (typeof state.floatingButton !== 'boolean') throw new Error('Invalid floatingButton.');
   for (const key of ['dictionary', 'snippets', 'transforms', 'history', 'notes', 'meetings', 'calendar', 'devices']) {
     if (!Array.isArray(state[key]) || state[key].length > 50000) throw new Error(`Invalid ${key}.`);
     for (const entry of state[key]) {

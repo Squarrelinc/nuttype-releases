@@ -22,6 +22,7 @@ public static class NutTypeDesktop {
   static JavaScriptSerializer json = new JavaScriptSerializer();
   static object gate = new object();
   static Dictionary<string,int[]> bindings = new Dictionary<string,int[]>();
+  static Dictionary<string,bool> quiet = new Dictionary<string,bool>(); // no HashSet: it needs System.Core, which Add-Type does not reference here
   static Dictionary<string,bool> previous = new Dictionary<string,bool>();
   static Queue<Dictionary<string,object>> commands = new Queue<Dictionary<string,object>>();
   static void Emit(object value) { lock(gate) { Console.WriteLine(json.Serialize(value));Console.Out.Flush(); } }
@@ -71,7 +72,10 @@ public static class NutTypeDesktop {
       case "super":case "win":case "meta":return 0x5b;
       case "space":return 0x20;
       case "escape":return 0x1b;
-      default:if(key.Length==1)return (int)char.ToUpperInvariant(key[0]);throw new Exception("Unsupported shortcut key: "+key);
+      default:
+        if(key.Length==1)return (int)char.ToUpperInvariant(key[0]);
+        int f;if((key[0]=='F'||key[0]=='f')&&int.TryParse(key.Substring(1),out f)&&f>=1&&f<=24)return 0x6F+f; // VK_F1 is 0x70
+        throw new Exception("Unsupported shortcut key: "+key);
     }
   }
   static bool Down(int code) { return (GetAsyncKeyState(code)&0x8000)!=0 || code==0x5b&&(GetAsyncKeyState(0x5c)&0x8000)!=0; }
@@ -84,7 +88,10 @@ public static class NutTypeDesktop {
         var source=(Dictionary<string,object>)message["bindings"];
         var next=new Dictionary<string,int[]>();
         foreach(var item in source){string binding=Convert.ToString(item.Value);if(binding.Length==0)continue;var keys=binding.Split('+');var codes=new int[keys.Length];for(int i=0;i<keys.Length;i++)codes[i]=Code(keys[i]);next[item.Key]=codes;}
-        bindings=next;previous.Clear();result=true;
+        bindings=next;previous.Clear();quiet.Clear();
+        // Keys still held from setting the shortcut must not fire it: count them as already pressed, release silent.
+        foreach(var item in next){bool all=true;foreach(int code in item.Value)if(!Down(code)){all=false;break;}if(all){previous[item.Key]=true;quiet[item.Key]=true;}}
+        result=true;
       } else if(action=="paste") {
         var current=Context(false,Value(message,"selection")!="");
         if(Value(message,"window")!=Convert.ToString(current["window"]))throw new Exception("Target changed. Transcript saved; use Copy transcript.");
@@ -106,7 +113,7 @@ public static class NutTypeDesktop {
     var timer=new System.Windows.Forms.Timer();timer.Interval=15;
     timer.Tick+=(sender,args)=>{
       while(true){Dictionary<string,object> command=null;lock(commands){if(commands.Count>0)command=commands.Dequeue();}if(command==null)break;Handle(command);}
-      foreach(var item in bindings){bool pressed=true;foreach(int code in item.Value)if(!Down(code)){pressed=false;break;}bool old=previous.ContainsKey(item.Key)&&previous[item.Key];if(pressed!=old){previous[item.Key]=pressed;Emit(new{@event=pressed?"pressed":"released",action=item.Key});}}
+      foreach(var item in bindings){bool pressed=true;foreach(int code in item.Value)if(!Down(code)){pressed=false;break;}bool old=previous.ContainsKey(item.Key)&&previous[item.Key];if(pressed!=old){previous[item.Key]=pressed;if(!pressed&&quiet.Remove(item.Key))continue;Emit(new{@event=pressed?"pressed":"released",action=item.Key});}}
     };
     timer.Start();Emit(new{@event="ready"});Application.Run();
   }

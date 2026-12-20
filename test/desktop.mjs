@@ -52,9 +52,38 @@ try{
   assert.equal((await page.evaluate(()=>window.nuttype.call('settings',{settings:{speechServer:'http://127.0.0.2:9'}}))).speechTokenSet,false);assert.equal(fs.existsSync(tokenFile),false);
   await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken);assert.equal((await page.evaluate(()=>window.nuttype.call('speech-token',{token:''}))).speechTokenSet,false);
   await page.evaluate(()=>window.nuttype.call('settings',{settings:{speechServer:'http://127.0.0.1:9'}}));await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken);
+  // Floating dictation button: on by default wherever it can stay on top; its hover stack and the switch work live.
+  const floatingAvailable=(await page.evaluate(()=>window.nuttype.call('state'))).floatingAvailable;
+  const floatingWindow=()=>instance.evaluate(({BrowserWindow})=>{const window=BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().endsWith('/floating.html'));return window?{shown:window.isVisible(),width:window.getBounds().width}:null;});
+  if(floatingAvailable){
+    assert.deepEqual(await floatingWindow(),{shown:true,width:6});
+    const dock=instance.windows().find(window=>window.url().endsWith('/floating.html'));
+    // Headless input is window-relative: a real hover would chase the resize, so the pill gets its enter event directly.
+    await dock.locator('#dock').dispatchEvent('mouseenter');await dock.getByRole('button',{name:'Dictate',exact:true}).hover();
+    await dock.getByRole('tooltip').filter({hasText:'Dictate Ctrl + Win + Space'}).waitFor();
+    for(const name of ['Meeting record','Scratchpad'])await dock.getByRole('button',{name,exact:true}).waitFor();
+    assert.equal((await floatingWindow()).width,240);
+    await page.evaluate(()=>window.nuttype.call('floating-button',{on:false}));assert.equal((await floatingWindow()).shown,false);
+    await page.evaluate(()=>window.nuttype.call('floating-button',{on:true}));assert.deepEqual(await floatingWindow(),{shown:true,width:6});
+  }else assert.equal(await floatingWindow(),null);
   // Settings form: every field and all five checkboxes belong to it (by form attribute); model search does not.
   await page.getByRole('button',{name:'Settings',exact:true}).click();
-  assert.deepEqual(await page.evaluate(()=>[...document.getElementById('settings-form').elements].map(x=>x.name).filter(Boolean).sort()),['autoPaste','autoTransform','backend','commandShortcut','context','diarizationModelPath','dictationShortcut','excludedApps','historyDays','language','learnCorrections','llmModel','llmUrl','polishShortcut','retainAudio','scratchpadShortcut','speechServer','speechToken','startup','theme','toggleShortcut']);
+  assert.deepEqual(await page.evaluate(()=>[...document.getElementById('settings-form').elements].map(x=>x.name).filter(Boolean).sort()),['autoPaste','autoTransform','backend','context','diarizationModelPath','excludedApps','historyDays','language','learnCorrections','llmModel','llmUrl','retainAudio','speechServer','speechToken','startup','theme']);
+  // Press-to-set shortcut: click, hold keys, saved at once. Modifier-only saves on release; Esc cancels; overlap is refused and the old value stays.
+  const field=page.locator('#scratchpadShortcut');
+  await field.click();await page.keyboard.down('Control');await page.keyboard.down('Alt');await page.keyboard.press('KeyK');await page.keyboard.up('Alt');await page.keyboard.up('Control');
+  await page.getByText('Shortcut saved: Ctrl + Alt + K.').waitFor();assert.equal(await field.inputValue(),'Control+Alt+K');
+  assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.scratchpadShortcut,'Control+Alt+K');
+  await field.click();await page.keyboard.press('Escape');assert.equal(await field.inputValue(),'Control+Alt+K');
+  await field.click();await page.keyboard.down('Control');await page.keyboard.down('Meta');await page.keyboard.up('Meta');await page.keyboard.up('Control');
+  await page.getByText('Each shortcut needs its own keys',{exact:false}).waitFor();assert.equal(await field.inputValue(),'Control+Alt+K');
+  assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.scratchpadShortcut,'Control+Alt+K');
+  // Esc with a modifier held, or an unsupported key, cancels: a later modifier release saves nothing.
+  await field.click();await page.keyboard.down('Control');await page.keyboard.down('Shift');await page.keyboard.press('Minus');await page.keyboard.up('Shift');await page.keyboard.up('Control');
+  await page.getByText('Use letters, numbers, F1-F24 or Space. Nothing changed.').waitFor();assert.equal(await field.inputValue(),'Control+Alt+K');
+  await field.click();await page.keyboard.down('Control');await page.keyboard.press('Escape');await page.keyboard.down('Alt');await page.keyboard.up('Alt');await page.keyboard.up('Control');
+  assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.scratchpadShortcut,'Control+Alt+K');
+  if(floatingAvailable)assert.equal(await page.getByLabel('Floating dictation button',{exact:true}).isChecked(),true);
   // Test and development runs never update themselves: the card says so and Check for updates is refused.
   await page.locator('#update-body',{hasText:'only in the released Windows and Linux apps'}).waitFor();
   await assert.rejects(page.evaluate(()=>window.nuttype.call('update-check')),/Updates are off in this build/);
@@ -216,6 +245,12 @@ try{
   await page.locator('.speak-key').click();await page.waitForFunction(()=>document.body.dataset.phase==='recording');
   assert.equal(await page.evaluate(async()=>{window.testMedia.reject(new Error('Late device failure.'));await new Promise(done=>setTimeout(done,300));return window.testMedia.streams[0].getAudioTracks()[0].readyState;}),'live');
   await page.evaluate(()=>window.nuttype.call('cancel'));await page.waitForFunction(()=>document.body.dataset.phase==='idle');await page.reload();await page.waitForSelector('.speak-key');
+  // A dock hold released after a cancel and a new recording leaves the new recording alone.
+  if(floatingAvailable){const call=(action,input)=>page.evaluate(([action,input])=>window.nuttype.call(action,input),[action,input]);
+    await call('floating',{act:'press'});await page.waitForFunction(()=>document.body.dataset.phase==='recording');await call('cancel');await page.waitForFunction(()=>document.body.dataset.phase==='idle');
+    await call('record',{destination:'draft'});await page.waitForFunction(()=>document.body.dataset.phase==='recording');
+    await call('floating',{act:'release'});await page.waitForTimeout(500);assert.equal((await call('state')).status.phase,'recording');
+    await call('cancel');await page.waitForFunction(()=>document.body.dataset.phase==='idle');}
   // Reload mid-transcription keeps the busy label; a speech server that never answers holds main in processing.
   await page.evaluate(speechServer=>window.nuttype.call('settings',{settings:{speechServer}}),stubUrl);await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken);
   await page.locator('.speak-key').click();await page.waitForFunction(()=>document.body.dataset.phase==='recording');await page.waitForTimeout(1500);await page.evaluate(()=>window.nuttype.call('stop'));

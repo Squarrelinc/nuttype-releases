@@ -1,0 +1,14 @@
+html,body{margin:0;height:100%;overflow:hidden;background:transparent}
+body{display:flex;align-items:center;justify-content:flex-end;box-sizing:border-box;color:#EDEAE4;font:12px/1.35 "Segoe UI Variable Text","Segoe UI",system-ui,"Cantarell","Ubuntu",sans-serif;user-select:none}
+#dock{display:flex;flex-direction:column;gap:6px;width:6px;height:48px;box-sizing:border-box;background:#1E1A16;border:1px solid #A39E96;border-radius:999px}
+body[data-open] #dock{width:auto;height:auto;padding:5px;border-color:#4A443D;box-shadow:0 6px 18px #0006}
+body[data-phase=recording] #dock,body[data-phase=starting] #dock{border-color:#FF6B5B}
+button{display:none;place-items:center;width:34px;height:34px;padding:0;border-radius:50%;background:#2B2622;border:1px solid #4A443D;color:#EDEAE4;cursor:pointer}
+body[data-open] button{display:grid}
+button:hover{background:#3A352F;border-color:#A39E96}
+button:focus-visible{outline:2px solid #6E9BFF;outline-offset:2px}
+body[data-phase=recording] #dictate,body[data-phase=starting] #dictate{background:#D23A2A;border-color:#D23A2A;color:#fff}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#meeting circle{fill:#FF6B5B;stroke:none}
+#tip{position:fixed;right:58px;padding:5px 9px;white-space:nowrap;background:#1E1A16;border:1px solid #3A352F;border-radius:8px;box-shadow:0 4px 12px #0006}
+[hidden]{display:none!important}
