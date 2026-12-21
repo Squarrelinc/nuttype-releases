@@ -5,7 +5,6 @@ import android.view.inputmethod.*;
 import android.widget.*;
 import android.content.*;
 import android.text.InputType;
-import android.os.Build;
 import android.graphics.Color;
 import org.json.*;
 
@@ -19,7 +18,7 @@ public final class NutTypeIme extends InputMethodService {
     EditorInfo current=getCurrentInputEditorInfo();if(current==null||inputSession!=targetSession||!current.packageName.equals(targetPackage)||current.fieldId!=targetField||sensitive(current)){if(status!=null)status.setText("Target changed. Text is saved in NutType history.");return;}
     InputConnection connection=getCurrentInputConnection();if(connection!=null&&text!=null)connection.commitText(text,1);
   }};
-  @Override public void onCreate(){super.onCreate();IntentFilter filter=new IntentFilter();filter.addAction(RecordingService.RESULT);filter.addAction(RecordingService.STATE);if(Build.VERSION.SDK_INT>=33)registerReceiver(receiver,filter,Context.RECEIVER_NOT_EXPORTED);else registerReceiver(receiver,filter);}
+  @Override public void onCreate(){super.onCreate();RecordingService.listeners.add(receiver);}
   boolean sensitive(EditorInfo info){int variation=info.inputType&(InputType.TYPE_MASK_CLASS|InputType.TYPE_MASK_VARIATION);return variation==(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD)||variation==(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)||variation==(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)||variation==(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);}
   @Override public void onStartInput(EditorInfo info,boolean restarting){super.onStartInput(info,restarting);inputSession++;if(voice!=null)voice.setEnabled(!sensitive(info));}
   @Override public void onFinishInput(){inputSession++;super.onFinishInput();}
@@ -43,5 +42,5 @@ public final class NutTypeIme extends InputMethodService {
     final String source=selected.toString(),pkg=info.packageName;final int field=info.fieldId,session=inputSession;status.setText("Polishing locally…");
     new Thread(()->{try{JSONObject body=new JSONObject().put("text",source).put("prompt","Polish for grammar and clarity. Preserve meaning. Return only edited text.");JSONObject result=Relay.request(this,"/v1/rewrite",body.toString().getBytes("UTF-8"),"application/json");getMainExecutor().execute(()->{EditorInfo current=getCurrentInputEditorInfo();InputConnection connection=getCurrentInputConnection();if(current!=null&&connection!=null&&session==inputSession&&!sensitive(current)&&current.packageName.equals(pkg)&&current.fieldId==field&&source.contentEquals(connection.getSelectedText(0)==null?"":connection.getSelectedText(0)))connection.commitText(result.optString("text"),1);else status.setText("Selection changed. Original text preserved.");});}catch(Exception e){getMainExecutor().execute(()->status.setText(e.getMessage()));}}).start();
   }
-  @Override public void onDestroy(){unregisterReceiver(receiver);super.onDestroy();}
+  @Override public void onDestroy(){RecordingService.listeners.remove(receiver);super.onDestroy();}
 }

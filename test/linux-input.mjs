@@ -16,7 +16,7 @@ try{
   await desktop.start({dictate:'CTRL+ALT+J',toggle:'CTRL+ALT+K'});await desktop.enableInput();
   await page.getByRole('textbox',{name:'Practice dictation'}).fill('');await page.getByRole('textbox',{name:'Practice dictation'}).focus();
   await app.evaluate(async({clipboard,ClipboardItem,BrowserWindow})=>{const items=await clipboard.read();globalThis.nuttypeClipboardTest=await Promise.all(items.map(async item=>new ClipboardItem(Object.fromEntries(await Promise.all(item.types.map(async type=>[type,await item.getType(type)]))))));BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().endsWith('/index.html')).focus();await clipboard.writeText('NutType Linux portal paste test.');});
-  await page.getByRole('textbox',{name:'Practice dictation'}).click();await desktop.paste();
+  await page.getByRole('textbox',{name:'Practice dictation'}).click();await desktop.paste(await desktop.context());
   await page.waitForFunction(()=>document.querySelector('#practice')?.value==='NutType Linux portal paste test.');
   console.log('Linux native portal paste passes in isolated NutType text target.');
 }finally{

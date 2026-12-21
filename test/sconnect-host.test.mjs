@@ -465,8 +465,8 @@ test('quit held open by a connector that will not stop: quitting stays set until
 test('main refuses work while quit waits: no phase leaves idle, only state and cancel pass, shortcuts do nothing', () => {
   assert.deepEqual([...QUIT_SAFE], ['state', 'cancel']);
   const main = fs.readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  // One quit gate: the sconnect connector or the KWin dock unload (src/platform/kwin.mjs).
-  assert.match(main, /const quitting=\(\)=>!!\(sconnect\?\.quitting\|\|kwin\?\.quitting\);/);
+  // One quit gate: the sconnect connector, the KWin dock unload (src/platform/kwin.mjs) or a paste's clipboard cleanup.
+  assert.match(main, /const quitting=\(\)=>!!\(sconnect\?\.quitting\|\|kwin\?\.quitting\|\|clipboardQuit\);/);
   assert.match(main, /async function invoke\(action,input=\{\}\)\{\n.*\n  if\(quitting\(\)&&!QUIT_SAFE\.has\(action\)\)throw/);
   assert.match(main, /function shortcut\(action,pressed\)\{\n  if\(quitting\(\)\)return;/);
   // Work that awaited (target context) before starting still cannot leave idle: the one gate is setStatus (also while an update restarts).

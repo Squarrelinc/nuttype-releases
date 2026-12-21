@@ -31,8 +31,9 @@ export class WindowsDesktop extends EventEmitter {
   close(){this.child?.kill();}
 }
 
-export async function createDesktop(bindings){
+// options: Linux only (LinuxDesktop constructor).
+export async function createDesktop(bindings,options){
   if(process.platform==='win32'){const desktop=new WindowsDesktop();await desktop.start(bindings);return desktop;}
-  if(process.platform==='linux'){const {LinuxDesktop}=await import('./linux.mjs');const desktop=new LinuxDesktop();try{await desktop.start(bindings);return desktop;}catch(error){await desktop.close();throw error;}}
+  if(process.platform==='linux'){const {LinuxDesktop}=await import('./linux.mjs');const desktop=new LinuxDesktop(options);try{await desktop.start(bindings);return desktop;}catch(error){await desktop.close();throw error;}}
   throw new Error('Native input integration currently supports Windows and Linux.');
 }

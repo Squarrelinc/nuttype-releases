@@ -65,28 +65,37 @@ test('rewrite that resumes after quit began stays refused: idle, Cancel allowed,
   await downloading.promise;
   const outcome = main.invoke('transform', { id: 'polish' }).catch(error => error.message);
   await reached.promise; // rewrite now awaits the target context
-  assert.equal(main.phase, 'idle');
+  // The rewrite owns NutType from its start (busy, so Cancel and Escape reach it): quit waits for it, as for a recording.
+  assert.equal(main.phase, 'rewriting');
   app.quit();
-  assert.equal(host.quitting, true);
-  assert.equal(vetoes, 1, 'first quit held for the connector');
+  assert.equal(host.quitting, false);
+  assert.equal(vetoes, 1, 'quit refused while the rewrite runs');
+  assert.equal(await main.invoke('cancel'), true);
   context.resolve({ selection: 'some words', app: 'Editor', window: '1' });
-  // Unfixed main starts the (never-ending) rewrite instead of refusing it: fail within a bound, never hang.
-  const bound = new Promise(resolve => setTimeout(resolve, 2000, 'rewrite started after quit began'));
-  assert.equal(await Promise.race([outcome, bound]), 'NutType is quitting.');
+  // The cancelled rewrite resumes after its lookup: it must not start the (never-ending) rewrite. Fail within a bound, never hang.
+  const bound = new Promise(resolve => setTimeout(resolve, 2000, 'rewrite started after Cancel'));
+  assert.equal(await Promise.race([outcome, bound]), 'Cancelled.');
   assert.equal(main.phase, 'idle');
   assert.equal(main.operation, undefined);
   assert.equal(rewriteCalls, 0);
+  app.quit();
+  assert.equal(host.quitting, true);
+  assert.equal(vetoes, 2, 'quit held for the connector');
+  // Work asked for after quit began is refused and leaves idle, so the quit that follows the connector is not vetoed.
+  assert.equal(await main.invoke('transform', { id: 'polish' }).catch(error => error.message), 'NutType is quitting.');
+  assert.equal(main.phase, 'idle');
   assert.equal(await main.invoke('cancel'), true);
   await assert.rejects(main.invoke('record'), /NutType is quitting/);
   download.reject(new Error('released'));
   await signingIn;
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(quitEvents, 2);
-  assert.equal(vetoes, 1, 'second quit not vetoed');
+  assert.equal(quitEvents, 3);
+  assert.equal(vetoes, 2, 'quit after the connector not vetoed');
 
   // KWin dock: while quit waits for the script unload, shortcuts and new work start nothing, then quit completes.
   const unloading = Promise.withResolvers(), calls = [];
-  const kwin = kwinDock({ file: path.join(dir, 'kwin-dock.js'), pid: 1, bus: { call: async message => {
+  const kwin = kwinDock({ file: path.join(dir, 'kwin-dock.js'), pid: 1, bus: { name: ':1.2', addMethodHandler() {}, call: async message => {
+    if (message.member === 'GetNameOwner') return { body: [':1.1'] };
     calls.push(message.member);
     if (message.member === 'unloadScript' && calls.length > 3) await unloading.promise;
     return { body: message.member === 'loadScript' ? [1] : [true] };
@@ -98,7 +107,7 @@ test('rewrite that resumes after quit began stays refused: idle, Cancel allowed,
     sconnect: undefined, hub: window, overlay: window, kwin,
   });
   app.quit();
-  assert.equal(vetoes, 2, 'quit held for the dock unload');
+  assert.equal(vetoes, 3, 'quit held for the dock unload');
   assert.equal(kwin.quitting, true);
   main.shortcut('dictate', true); main.shortcut('toggle', true);
   assert.equal(main.phase, 'idle', 'no recording starts during the hold');
@@ -106,6 +115,6 @@ test('rewrite that resumes after quit began stays refused: idle, Cancel allowed,
   unloading.resolve();
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(calls, ['unloadScript', 'loadScript', 'run', 'unloadScript']);
-  assert.equal(quitEvents, 4);
-  assert.equal(vetoes, 2, 'quit after the unload not vetoed');
+  assert.equal(quitEvents, 5);
+  assert.equal(vetoes, 3, 'quit after the unload not vetoed');
 });

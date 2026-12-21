@@ -13,9 +13,13 @@ public final class RecordingService extends Service {
   static final CaptureGate gate=new CaptureGate();
   private AudioRecord microphone;private ByteArrayOutputStream audio;private volatile Thread capture;private String origin="app",contextApp="";private volatile java.net.HttpURLConnection connection;
   @Override public IBinder onBind(Intent intent){return null;}
-  void state(String text){sendBroadcast(new Intent(STATE).setPackage(getPackageName()).putExtra("text",text));}
+  // STATE and RESULT stay in this process, never broadcast: below Android 13 a receiver registered at run time is exported,
+  // so any app could forge a RESULT that the bubble or keyboard types into the focused field. Delivered on the main thread.
+  static final java.util.Set<BroadcastReceiver> listeners=new java.util.concurrent.CopyOnWriteArraySet<>();
+  void deliver(Intent intent){Context app=getApplicationContext();new Handler(Looper.getMainLooper()).post(()->{for(BroadcastReceiver listener:listeners)listener.onReceive(app,intent);});}
+  void state(String text){deliver(new Intent(STATE).putExtra("text",text));}
   void result(String text,String error){result(text,error,origin);}
-  void result(String text,String error,String to){sendBroadcast(new Intent(RESULT).setPackage(getPackageName()).putExtra("text",text).putExtra("error",error).putExtra("origin",to));}
+  void result(String text,String error,String to){deliver(new Intent(RESULT).putExtra("text",text).putExtra("error",error).putExtra("origin",to));}
   Notification listening(){
     NotificationManager manager=getSystemService(NotificationManager.class);manager.createNotificationChannel(new NotificationChannel("recording","Voice recording",NotificationManager.IMPORTANCE_LOW));
     PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,RecordingService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE);
@@ -58,9 +62,11 @@ public final class RecordingService extends Service {
         gate.stop();microphone.stop();microphone.release();microphone=null;gate.released();
         if(gate.cancelled()){state("Cancelled.");return;}
         byte[] bytes=audio.toByteArray();if(bytes.length<1600)throw new Exception("Recording too short.");try(FileOutputStream file=new FileOutputStream(recovery)){file.write(bytes);file.getFD().sync();}
-        state("Transcribing on your local model…");JSONObject response=Relay.request(this,"/v1/dictate",bytes,"application/octet-stream",current->connection=current,contextApp,gate::cancelled);if(gate.cancelled()){recovery.delete();return;}String text=response.optString("text");
+        state("Transcribing on your local model…");JSONObject response=Relay.request(this,"/v1/dictate",bytes,"application/octet-stream",current->connection=current,contextApp,gate::cancelled);if(gate.cancelled()){recovery.delete();return;}String text=response.optString("text"),warning=response.optString("warning");
         if(!text.isEmpty())Data.append(this,"history",new JSONObject().put("text",text).put("raw",response.optString("raw",text)).put("at",System.currentTimeMillis()));
-        recovery.delete();result(text,"");state(response.optString("warning","Words ready."));
+        // No words (silence, or Stop before any speech): answer as an error, or the bubble ends with no message at all.
+        if(text.isEmpty()&&warning.isEmpty())warning="No speech detected.";
+        recovery.delete();result(text,text.isEmpty()?warning:"");state(warning.isEmpty()?"Words ready.":warning);
       }catch(Exception e){if(gate.cancelled()){recovery.delete();state("Cancelled.");}else{if(audio!=null&&audio.size()>0&&!recovery.exists())try(FileOutputStream file=new FileOutputStream(recovery)){audio.writeTo(file);file.getFD().sync();}catch(IOException ignored){}result("",e.getMessage()+" Audio retained for retry when available.");state("Could not transcribe.");}}
       finally{gate.stop();if(microphone!=null){try{microphone.stop();}catch(Exception ignored){}microphone.release();microphone=null;}gate.released();capture=null;stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
         // Last: a START during teardown gets the busy answer instead of a capture this teardown would stop.

@@ -4,21 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { dockScript, kwinDock, DOCK_TITLE } from '../src/platform/kwin.mjs';
+import dbus from 'dbus-next';
+import { dockScript, queryScript, kwinDock, DOCK_TITLE, BAR_TITLE, REPORT } from '../src/platform/kwin.mjs';
+import { fakeWindow, fakeKwin, queryBus, KWIN } from './kwin-fakes.mjs';
 
-const signal=()=>{const fns=[];return {connect:fn=>fns.push(fn),emit:(...args)=>fns.forEach(fn=>fn(...args))};};
-// A fake KWin window: setting frameGeometry fires frameGeometryChanged, as KWin does.
-function fakeWindow(pid,caption,width,height){
-  const w={pid,caption,keepAbove:false,skipTaskbar:false,skipPager:false,skipSwitcher:false,frameGeometryChanged:signal(),_g:{x:10,y:10,width,height}};
-  Object.defineProperty(w,'frameGeometry',{get:()=>({...w._g}),set:g=>{w._g={...g};w.frameGeometryChanged.emit();}});
-  w.resize=(width,height)=>{w._g={...w._g,width,height};w.frameGeometryChanged.emit();};
-  return w;
-}
-function fakeKwin(windows,area){
-  const workspace={windowList:()=>windows,windowAdded:signal(),windowActivated:signal(),activeWindow:null,screensChanged:signal(),virtualScreenGeometryChanged:signal(),screens:['first','second'],currentDesktop:'desk',
-    clientArea:(option,screen,desktop)=>{assert.deepEqual([option,screen,desktop],['max','first','desk']);return {...area.value};}};
-  return {workspace,KWin:{MaximizeArea:'max'}};
-}
 
 test('dock script docks only its own titled window, flush right and centered, through resizes and screen changes',()=>{
   const dock=fakeWindow(4242,DOCK_TITLE,6,48),hub=fakeWindow(4242,'NutType',1180,820),other=fakeWindow(77,DOCK_TITLE,6,48);
@@ -47,14 +36,53 @@ test('dock script hands focus back to the window the user was in',()=>{
   browser.deleted=true;activate(dock);assert.equal(kwin.workspace.activeWindow,dock);
 });
 
-test('dock script text carries pid and title as data, not code',()=>{
-  const text=dockScript(1,'a"; evil(); "');
-  assert.match(text,/TITLE="a\\"; evil\(\); \\""/);
+test('dock script adopts the controls bar too: kept above, bottom-center of the active screen, focus handed back',()=>{
+  const bar=fakeWindow(7,BAR_TITLE,680,112),editor=fakeWindow(2,'Editor',800,600),stranger=fakeWindow(8,BAR_TITLE,680,112);
+  const area={value:{x:0,y:0,width:1920,height:1040},second:{x:1920,y:0,width:2560,height:1400}},kwin=fakeKwin([bar,editor,stranger],area);
+  kwin.workspace.activeWindow=editor;vm.runInNewContext(dockScript(7),kwin);
+  assert.deepEqual(bar.frameGeometry,{x:620,y:880,width:680,height:112});
+  assert.deepEqual([bar.keepAbove,bar.skipTaskbar,bar.skipPager,bar.skipSwitcher],[true,true,true,true]);
+  assert.deepEqual([stranger.frameGeometry.x,stranger.keepAbove],[10,false]);
+  // Work moves to the second screen: the bar follows on the next activation, resize or screen change.
+  kwin.workspace.activeScreen='second';kwin.workspace.windowActivated.emit(editor);
+  assert.deepEqual(bar.frameGeometry,{x:2860,y:1240,width:680,height:112});
+  bar.resize(600,112);assert.deepEqual(bar.frameGeometry,{x:2900,y:1240,width:600,height:112});
+  area.second={x:1920,y:0,width:2560,height:1000};kwin.workspace.virtualScreenGeometryChanged.emit();
+  assert.deepEqual(bar.frameGeometry,{x:2900,y:840,width:600,height:112});
+  // Hidden and shown again: the new window is placed at once.
+  const again=fakeWindow(7,BAR_TITLE,680,112);kwin.workspace.windowAdded.emit(again);
+  assert.deepEqual([again.frameGeometry.x,again.frameGeometry.y,again.keepAbove],[2860,840,true]);
+  // KWin activates the bar (shown, clicked): focus goes back to the editor.
+  kwin.workspace.activeWindow=bar;kwin.workspace.windowActivated.emit(bar);assert.equal(kwin.workspace.activeWindow,editor);
 });
+
+test('query script names the active window, as strings, and counts NutType\'s own dock and bar as none',()=>{
+  const dock=fakeWindow(1,DOCK_TITLE,6,48),bar=fakeWindow(1,BAR_TITLE,680,112),editor=fakeWindow(2,'Editor',800,600),hub=fakeWindow(1,'NutType',800,600);
+  const ask=active=>{const kwin=fakeKwin([dock,bar,editor,hub],{value:{x:0,y:0,width:1000,height:1000}});kwin.workspace.activeWindow=active;vm.runInNewContext(queryScript(1,':1.9','n0nce'),kwin);return kwin.reports;};
+  const head=[':1.9',REPORT.path,REPORT.iface,REPORT.member,'n0nce'];
+  assert.deepEqual(ask(editor),[[...head,String(editor.internalId),'2','class-2','Editor']]);
+  assert.deepEqual(ask(hub),[[...head,String(hub.internalId),'1','class-1','NutType']]);
+  for(const w of [dock,bar,null])assert.deepEqual(ask(w),[[...head,'','','','']]);
+  // A title that changed since the last activation: the query reads it now.
+  editor.caption='Password manager';assert.equal(ask(editor)[0][8],'Password manager');
+});
+
+test('query script text carries bus name and nonce as data, not code',()=>{
+  const text=queryScript(1,'a"; evil(); "','b"; evil(); "');
+  assert.match(text,/"a\\"; evil\(\); \\"","\/com/);assert.match(text,/"b\\"; evil\(\); \\""/);
+});
+
+
+// Fake session bus for script loads: answer(message) gives each call's reply.
+function busOf(answer){
+  const bus={name:':1.50',handlers:[],sent:[],addMethodHandler:fn=>bus.handlers.push(fn),send:message=>bus.sent.push(message),
+    call:message=>message.member==='GetNameOwner'?Promise.resolve({body:[KWIN]}):answer(message)};
+  return bus;
+}
 
 test('kwinDock loads, runs and unloads its own named script in order, and removes the file',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-kwin-')),file=path.join(dir,'kwin-dock.js'),calls=[];
-  const bus={call:async message=>{calls.push([message.path,message.member,...message.body]);assert.ok(fs.existsSync(file));return {body:message.member==='loadScript'?[7]:[true]};}};
+  const bus=busOf(async message=>{calls.push([message.path,message.member,...message.body]);if(message.member!=='unloadScript')assert.ok(fs.existsSync(file));return {body:message.member==='loadScript'?[7]:[true]};});
   const kwin=kwinDock({file,pid:99,bus});
   await Promise.all([kwin.set(true),kwin.set(true)]);
   assert.equal(kwin.loaded,true);assert.match(fs.readFileSync(file,'utf8'),/const PID=99,/);
@@ -66,8 +94,8 @@ test('kwinDock loads, runs and unloads its own named script in order, and remove
 
 const scratch=t=>{const dir=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-kwin-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return path.join(dir,'kwin-dock.js');};
 // Fake KWin: fail(member) decides each answer: undefined answers, an Error rejects, 'stall' never answers.
-const fakeBus=(calls,fail=()=>{})=>({call:message=>{calls.push(message.member);const f=fail(message.member);
-  if(f==='stall')return new Promise(()=>{});if(f instanceof Error)return Promise.reject(f);return Promise.resolve({body:message.member==='loadScript'?[f??3]:[true]});}});
+const fakeBus=(calls,fail=()=>{})=>busOf(message=>{calls.push(message.member);const f=fail(message.member);
+  if(f==='stall')return new Promise(()=>{});if(f instanceof Error)return Promise.reject(f);return Promise.resolve({body:message.member==='loadScript'?[f??3]:[true]});});
 
 test('kwinDock: a refused, failed or stalled load leaves nothing behind, and the next set(true) retries',async t=>{
   const file=scratch(t);
@@ -82,16 +110,52 @@ test('kwinDock: a refused, failed or stalled load leaves nothing behind, and the
 });
 
 test('kwinDock: a session bus that throws at once rejects cleanly and leaves no file',async t=>{
-  const file=scratch(t),kwin=kwinDock({file,pid:8,callLimit:20,bus:{call(){throw new Error('no session bus');}}});
+  const file=scratch(t),kwin=kwinDock({file,pid:8,callLimit:20,bus:{addMethodHandler(){},call(){throw new Error('no session bus');}}});
   await assert.rejects(kwin.set(true),/no session bus/);assert.equal(kwin.loaded,false);assert.equal(fs.existsSync(file),false);
   await new Promise(resolve=>setTimeout(resolve,40)); // no stray timeout rejection may follow (node:test fails on one)
 });
+
+test('kwinDock query: the active window now, from KWin only, with its own nonce; checked; nothing left behind',async t=>{
+  const file=scratch(t),dir=path.dirname(file);let active=fakeWindow(2,'notes.txt',800,600),sender=KWIN;
+  const bus=queryBus({active:()=>active,sender:()=>sender}),kwin=kwinDock({file,pid:9,bus,callLimit:100});
+  assert.deepEqual(await kwin.query(),{id:String(active.internalId),pid:2,app:'class-2',title:'notes.txt'});
+  assert.equal(bus.sent.at(-1).type,dbus.MessageType.METHOD_RETURN);
+  // Fresh each time: a new window or a new title shows at once.
+  active.caption='Password manager';assert.equal((await kwin.query()).title,'Password manager');
+  active=null;assert.deepEqual(await kwin.query(),{id:'',pid:0,app:'',title:''});
+  // Each query script is unloaded and its file removed, in the background (poll: a slow runner takes longer than 10 ms).
+  for(let i=0;i<200&&(fs.readdirSync(dir).length||bus.calls.filter(c=>c[0]==='unloadScript').length<3);i++)await new Promise(resolve=>setTimeout(resolve,5));
+  const loads=bus.calls.filter(c=>c[0]==='loadScript'),unloads=bus.calls.filter(c=>c[0]==='unloadScript').map(c=>c[1]);
+  assert.equal(loads.length,3);for(const [,,script] of loads){assert.match(script,/^nuttype-query-9-[0-9a-f]{12}$/);assert.equal(unloads.filter(u=>u===script).length,1);}
+  assert.deepEqual(fs.readdirSync(dir),[]);
+  // Another session process answering: refused, and the query fails (callers refuse to paste) rather than trusting it.
+  active=fakeWindow(3,'chat',800,600);sender=':1.66';
+  await assert.rejects(kwin.query(),/KWin did not answer/);assert.equal(bus.sent.at(-1).errorName,'org.freedesktop.DBus.Error.AccessDenied');
+});
+
+test('kwinDock query: KWin replaced (new owner) or a bad answer never yields a target',async t=>{
+  // The answer comes from the old KWin connection after org.kde.KWin moved: refused.
+  let owner=KWIN;const active=fakeWindow(2,'notes.txt',800,600);
+  const moved=queryBus({active:()=>active,owner:()=>owner}),kwin=kwinDock({file:scratch(t),pid:9,bus:moved,callLimit:100});
+  owner=':1.99';await assert.rejects(kwin.query(),/KWin did not answer/);
+  // A stray answer with no matching nonce: refused, handled.
+  const stray=new dbus.Message({type:dbus.MessageType.METHOD_CALL,serial:1,sender:KWIN,path:REPORT.path,interface:REPORT.iface,member:REPORT.member,signature:'sssss',body:['nope','','','','']});
+  assert.equal(moved.handlers[0](stray),true);assert.equal(moved.sent.at(-1).errorName,'org.freedesktop.DBus.Error.AccessDenied');
+  assert.equal(moved.handlers[0]({...stray,path:'/elsewhere'}),false);
+  // From KWin but malformed: none.
+  const id=String(active.internalId);
+  for(const bad of [a=>[a[0],'not-a-uuid',...a.slice(2)],a=>[a[0],id,'12x',...a.slice(3)],a=>[...a.slice(0,3),'a'.repeat(257),a[4]],a=>[...a.slice(0,4),'b'.repeat(4097)],a=>[a[0],'',...a.slice(2)]]){
+    const k=kwinDock({file:scratch(t),pid:9,bus:queryBus({active:()=>active,body:bad}),callLimit:100});
+    assert.deepEqual(await k.query(),{id:'',pid:0,app:'',title:''});
+  }
+});
+
 
 test('kwinDock holdQuit: once, unloads after a pending load, and quits by the deadline when KWin stalls',async t=>{
   const file=scratch(t),event=()=>({prevented:false,preventDefault(){this.prevented=true;}});
   // Pending load: quit waits for it, then unloads.
   let calls=[],quits=0,release;const gate=new Promise(resolve=>{release=resolve;});
-  const slow={call:async message=>{calls.push(message.member);if(message.member==='run')await gate;return {body:message.member==='loadScript'?[3]:[true]};}};
+  const slow=busOf(async message=>{calls.push(message.member);if(message.member==='run')await gate;return {body:message.member==='loadScript'?[3]:[true]};});
   let kwin=kwinDock({file,pid:6,bus:slow});const loading=kwin.set(true);
   const first=event();assert.equal(kwin.holdQuit(first,{quit:()=>quits++}),true);assert.equal(first.prevented,true);
   await new Promise(resolve=>setTimeout(resolve,10));release();await loading;await new Promise(resolve=>setTimeout(resolve,10));
@@ -105,4 +169,37 @@ test('kwinDock holdQuit: once, unloads after a pending load, and quits by the de
 
 test('floating page title is the one the dock script matches',()=>{
   assert.match(fs.readFileSync(new URL('../src/renderer/floating.html',import.meta.url),'utf8'),new RegExp(`<title>${DOCK_TITLE}</title>`));
+});
+
+test('controls bar page title is the one the dock script matches',()=>{
+  assert.match(fs.readFileSync(new URL('../src/renderer/overlay.html',import.meta.url),'utf8'),new RegExp(`<title>${BAR_TITLE}</title>`));
+});
+
+test('kwinDock query: the answer returns at once, never after a slow unload; cleanup still finishes',async t=>{
+  const file=scratch(t);let finish;const unloading=new Promise(resolve=>{finish=resolve;});
+  const bus=queryBus({active:()=>fakeWindow(2,'notes.txt',800,600),unload:()=>unloading}),kwin=kwinDock({file,pid:9,bus,callLimit:5000});
+  const start=performance.now(),answer=await kwin.query();
+  assert.equal(answer.title,'notes.txt');assert.ok(performance.now()-start<1000,`answered after ${performance.now()-start} ms`);
+  // Removal runs in the background: poll (a loaded test machine can take more than a few ms).
+  for(let i=0;i<200&&fs.readdirSync(path.dirname(file)).length;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(fs.readdirSync(path.dirname(file)).length,0,'query file removed once the script ran');
+  assert.equal(bus.calls.filter(c=>c[0]==='unloadScript').length,1,'unload started in the background');finish();
+});
+
+test('kwinDock query: a stalled KWin fails within the limit given',async t=>{
+  const bus=queryBus({active:()=>null,run:()=>'stall'}),kwin=kwinDock({file:scratch(t),pid:9,bus,callLimit:5000});
+  const start=performance.now();await assert.rejects(kwin.query({limit:50}),/KWin did not answer/);
+  assert.ok(performance.now()-start<500);
+});
+
+test('kwinDock query: a failed file removal still unloads the script, and nothing rejects unhandled',async t=>{
+  const unhandled=[],seen=error=>unhandled.push(error);process.on('unhandledRejection',seen);t.after(()=>process.off('unhandledRejection',seen));
+  const denied=()=>Object.assign(new Error('EACCES: permission denied'),{code:'EACCES'});
+  const saved=[fs.promises.rm,fs.rmSync];t.after(()=>{[fs.promises.rm,fs.rmSync]=saved;});
+  fs.promises.rm=async(p,...rest)=>{if(String(p).includes('-query-'))throw denied();return saved[0](p,...rest);};
+  fs.rmSync=(p,...rest)=>{if(String(p).includes('-query-'))throw denied();return saved[1](p,...rest);};
+  const bus=queryBus({active:()=>fakeWindow(2,'notes.txt',800,600)}),kwin=kwinDock({file:scratch(t),pid:9,bus});
+  assert.equal((await kwin.query()).title,'notes.txt');
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(bus.calls.filter(c=>c[0]==='unloadScript').length,1);assert.deepEqual(unhandled,[]);
 });

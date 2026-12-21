@@ -16,7 +16,7 @@ public final class BubbleService extends Service {
   private final Handler handler=new Handler(Looper.getMainLooper());private String copied="";
   private final Runnable hold=()->{if(!active&&!processing&&!moved){held=true;startRecording();}};
   private final BroadcastReceiver receiver=new BroadcastReceiver(){@Override public void onReceive(Context c,Intent intent){
-    if(!"bubble".equals(intent.getStringExtra("origin")))return;
+    if(!RecordingService.RESULT.equals(intent.getAction())||!"bubble".equals(intent.getStringExtra("origin")))return;
     active=processing=false;String text=intent.getStringExtra("text"),error=intent.getStringExtra("error");
     look(0);bubble.setContentDescription("NutType voice bubble. Tap or hold to dictate.");
     if(error!=null&&!error.isEmpty()){Toast.makeText(c,error,Toast.LENGTH_LONG).show();refresh();return;}
@@ -50,7 +50,7 @@ public final class BubbleService extends Service {
       if(event.getAction()==MotionEvent.ACTION_CANCEL){handler.removeCallbacks(hold);if(held&&active)startService(new Intent(BubbleService.this,RecordingService.class).setAction(RecordingService.CANCEL));return true;}
       return true;
     }});
-    IntentFilter filter=new IntentFilter(RecordingService.RESULT);if(Build.VERSION.SDK_INT>=33)registerReceiver(receiver,filter,Context.RECEIVER_NOT_EXPORTED);else registerReceiver(receiver,filter);refresh();
+    RecordingService.listeners.add(receiver);refresh();
   }
   // Bubble look matches app: kernel yellow idle, red tally recording, ink while transcribing, yellow Copy pill fallback.
   private void look(int state){
@@ -92,5 +92,5 @@ public final class BubbleService extends Service {
   private void cancelRecording(){if(!active)return;startService(new Intent(this,RecordingService.class).setAction(RecordingService.CANCEL));active=false;look(0);bubble.setContentDescription("NutType voice bubble. Tap or hold to dictate.");refresh();}
   private void stopRecording(){startService(new Intent(this,RecordingService.class).setAction(RecordingService.STOP));active=false;processing=true;look(2);bubble.setContentDescription("NutType transcribing");}
   private void copy(){try{((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("NutType",copied));Toast.makeText(this,"Words copied. Tap your text field and paste.",Toast.LENGTH_LONG).show();}catch(RuntimeException error){Toast.makeText(this,"Words saved in NutType History. Open app to copy them.",Toast.LENGTH_LONG).show();}}
-  @Override public void onDestroy(){instance=null;handler.removeCallbacksAndMessages(null);try{unregisterReceiver(receiver);}catch(Exception ignored){}if(bubble!=null)try{manager.removeView(bubble);}catch(Exception ignored){}if(controls!=null)try{manager.removeView(controls);}catch(Exception ignored){}stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
+  @Override public void onDestroy(){instance=null;handler.removeCallbacksAndMessages(null);RecordingService.listeners.remove(receiver);if(bubble!=null)try{manager.removeView(bubble);}catch(Exception ignored){}if(controls!=null)try{manager.removeView(controls);}catch(Exception ignored){}stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
 }

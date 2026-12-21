@@ -53,7 +53,7 @@ export async function rewrite(text, prompt, settings, { signal, fetcher = fetch 
 export function cleanupRules(level, language) {
   const edit = { light:'Remove speech fillers and fix punctuation and grammar. Apply spoken self-corrections.', medium:'Remove speech fillers. Apply spoken self-corrections. Improve clarity without losing details.', high:'Remove speech fillers. Apply spoken self-corrections. Make wording concise and polished without losing facts.' }[level];
   const regional={'en-GB':'Use British English spelling.','en-CA':'Use Canadian English spelling.','de-CH':'Use Swiss German spelling with ss instead of ß.'}[language]??'';
-  return `${edit ?? 'Preserve the raw transcript.'} ${regional} Replace superseded details rather than retaining both. Example: "meeting Tuesday actually Wednesday" becomes "meeting Wednesday". Format spoken lists and paragraphs.`;
+  return `${edit ?? 'Preserve the raw transcript.'} ${regional} Replace superseded details rather than retaining both. Example: "meeting Tuesday actually Wednesday" becomes "meeting Wednesday". Format spoken lists and paragraphs. Never translate: keep each word in the language it was spoken, so mixed Chinese and English stays mixed.`;
 }
 
 export const spellingList = dictionary => dictionary.map(x=>x.word).join(', ').slice(0,4000);

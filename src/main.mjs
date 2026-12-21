@@ -14,7 +14,7 @@ import { processText } from './core/pipeline.mjs';
 import { collision, insights, isSensitive, saveNoteVersion, wordCount, spellingCorrection } from './core/text.mjs';
 import { rewrite, modelsAt, localEndpoint } from './core/llm.mjs';
 import { createDesktop } from './platform/desktop.mjs';
-import { kwinDock, DOCK_TITLE } from './platform/kwin.mjs';
+import { kwinDock, DOCK_TITLE, BAR_TITLE } from './platform/kwin.mjs';
 import { parseTranscript, parseCalendar, meetingEvidence, transcribeSpeakers } from './core/meeting.mjs';
 import { startRelay, createRelayServer, pairDevice, relayService, tokenHash } from './relay.mjs';
 import { QUIT_SAFE, createHost } from './sconnect/host.mjs';
@@ -68,7 +68,7 @@ const audioRoot=()=>path.join(dataRoot(),'audio');
 const send=(channel,data)=>{for(const window of [hub,overlay,floating])if(window&&!window.isDestroyed())window.webContents.send(channel,data);};
 // Quit waits for the connector: nothing may leave idle then, even work that awaited before starting (it would veto quit).
 // Quit holds for the sconnect connector or the KWin dock unload: start nothing new meanwhile.
-const quitting=()=>!!(sconnect?.quitting||kwin?.quitting);
+const quitting=()=>!!(sconnect?.quitting||kwin?.quitting||clipboardQuit);
 const setStatus=(phase,message)=>{if(phase!=='idle'&&(quitting()||updateQuitting))throw new Error('NutType is quitting.');status={phase,message};send('nuttype:status',status);};
 const broadcast=()=>send('nuttype:changed',{});
 // One rule for a model file chosen by path: an existing regular file ending in .gguf (any case).
@@ -127,9 +127,13 @@ const currentRoute=(host=(s=>s.unreadable?CHOSEN:s.pin?.label)(sconnectState()))
 // The client sends only to the computer pinned when the route was planned here; a pin changed since falls back to local.
 // Unreadable sconnect state: the sconnect route fails at once, so the audio stays on this computer (local fallback).
 const CHOSEN='Your chosen computer',unreadable={host:CHOSEN,transcribe:()=>Promise.reject(new Error('Its settings could not be read.'))};
+// ownSpeech: this app's own transcriptions now on the shared speech worker (dictation, command, recovery). Only those make
+// cancel() stop speech work; the relay's requests (phone transcriptions) share the worker and are never NutType's to stop.
+// A request stops counting once its operation aborts (once, never below 0): a cancelled one may settle late (model hash).
+let ownSpeech=0;
 const transcribe=(audio,vocabulary,signal,{meeting=false}={})=>{
   const cloud=cloudSelected(),st=meeting?{}:sconnectState(),pin=st.pin;
-  return transcribeAudio({settings:store.state.settings,credential:speechCredential(),local:payload=>speech.request('transcribe',payload),audio,vocabulary,signal,cloud:cloud?options=>cloudTranscribe({cloud,...options,onSignIn:cloudSignedOut}):undefined,sconnect:st.unreadable?unreadable:pin?{host:pin.label,transcribe:options=>sconnectClient.transcribe({...options,environmentId:pin.id})}:undefined});
+  return transcribeAudio({settings:store.state.settings,credential:speechCredential(),local:payload=>{const request=speech.request('transcribe',payload);if(!signal||signal.aborted)return request;ownSpeech++;let counted=true;const done=()=>{if(counted){counted=false;ownSpeech--;}};signal.addEventListener('abort',done,{once:true});return request.finally(()=>{signal.removeEventListener('abort',done);done();});},audio,vocabulary,signal,cloud:cloud?options=>cloudTranscribe({cloud,...options,onSignIn:cloudSignedOut}):undefined,sconnect:st.unreadable?unreadable:pin?{host:pin.label,transcribe:options=>sconnectClient.transcribe({...options,environmentId:pin.id})}:undefined});
 };
 function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,liveShortcuts:!!desktop?.liveBind,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),floatingAvailable:!!floating,loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?{...sconnect.status(),...sconnectState()}:null,route:{...(({kind,fallback,note,host})=>({kind,fallback,note,host}))(currentRoute()),unpinned:currentRoute('').kind},update:updater?.state(),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
 function showHub(page){hub.show();hub.focus();if(page)hub.webContents.send('nuttype:navigate',page);}
@@ -140,13 +144,25 @@ function placeFloating(open=false){if(!floating||floating.isDestroyed())return;c
 // A dock release stops its own recording directly: the keyboard path would arm the double-tap timer.
 function releaseDock(){const id=dockHold;dockHold=undefined;if(id!==undefined&&id===sequence)stopRecording();}
 const showFloating=()=>{placeFloating();floating.showInactive();floating.setAlwaysOnTop(true,'floating');};
-// KDE Wayland: the dock shows only once its KWin script runs (unplaced it would sit mid-screen); off unloads the script.
+// KDE Wayland: the dock shows only once the KWin script runs (unplaced it would sit mid-screen). The script also places
+// the controls bar and reports the active window, so it stays loaded from start to quit, button on or off.
 function applyFloating(){
-  if(!floating||floating.isDestroyed())return;const on=store.state.floatingButton;if(!on)floating.hide();
-  if(!kwin){if(on)showFloating();return;}
-  kwin.set(on).then(()=>{if(on&&store.state.floatingButton&&!floating.isDestroyed())showFloating();},error=>{floating.hide();send('nuttype:error',`Floating button needs KWin scripting: ${error.message}`);});
+  if(!floating||floating.isDestroyed())return;if(!store.state.floatingButton){floating.hide();return;}
+  if(!kwin){showFloating();return;}
+  kwin.set(true).then(()=>{if(store.state.floatingButton&&!floating.isDestroyed())showFloating();},error=>{floating.hide();send('nuttype:error',`Floating button needs KWin scripting: ${error.message}`);});
 }
 function showOverlay(){if(overlay&&!overlay.isDestroyed()){overlay.showInactive();overlay.setAlwaysOnTop(true,'floating');}}
+// One action at a time owns status, the controls bar and Cancel: a recording once it finishes, a rewrite, a manual Paste
+// or an Undo. own() refuses while anything is busy and keeps status busy, so Cancel and Escape reach the action. Cancel
+// aborts the owner and clears it. An action writes status, bar and results only while owns() holds.
+function own(phase,message){if(status.phase!=='idle')throw busyError('Finish current action first.');setStatus(phase,message);return operation=new AbortController();}
+const owns=controller=>!!controller&&operation===controller;
+// Manual Paste or Undo as the owner: work(signal) returns the status to show after, or throws (its message shows).
+async function ownedPaste(message,work){
+  const controller=own('pasting',message);let after='Ready.';
+  try{after=await work(controller.signal);}catch(error){after=error.message;throw error;}
+  finally{if(owns(controller)){operation=undefined;setStatus('idle',after);}}
+}
 function audioPath(name){if(typeof name!=='string'||!/^[-a-zA-Z0-9_.]+\.(wav|f32)$/.test(name))throw new Error('Invalid recording reference.');return path.join(audioRoot(),name);}
 function persistAudio(samples,suffix='wav'){fs.mkdirSync(audioRoot(),{recursive:true,mode:0o700});const name=`${randomUUID()}.${suffix}`;fs.writeFileSync(audioPath(name),suffix==='wav'?wav(samples):Buffer.from(samples.buffer,samples.byteOffset,samples.byteLength),{mode:0o600});return name;}
 function removeAudio(name){if(name){try{fs.unlinkSync(audioPath(name));}catch{}}}
@@ -161,15 +177,52 @@ async function targetContext({selection=false}={}){
   return context;
 }
 
-async function insertText(text,context){
+// One clipboard transaction at a time, through its restore: a cancelled paste still waiting on a check and then restoring
+// the clipboard never meets a newer paste's or a Copy's write. work(keep): keep(promise) holds the turn until promise
+// settles, after work itself has returned (a paste's restore runs on while the user dictates again).
+let clipboardChain=Promise.resolve(),clipboardPending=0,clipboardQuit,pendingRestore,ownKlipper;
+function clipboardTurn(work){let tail;clipboardPending++;const run=clipboardChain.then(()=>work(promise=>{tail=promise;}));clipboardChain=run.then(()=>tail,()=>tail).catch(()=>{}).finally(()=>{clipboardPending--;});return run;}
+// Rejects once signal aborts: Cancel never waits on a stalled clipboard check.
+function cancelled(signal){return new Promise((_,reject)=>{const stop=()=>reject(new Error('Cancelled.'));if(signal?.aborted)stop();else signal?.addEventListener('abort',stop,{once:true});});}
+// A clipboard cleanup failure is shown whoever owns the status now; when nothing does, on the controls bar too.
+function clipboardTrouble(message){send('nuttype:error',message);if(status.phase==='idle'){setStatus('idle',message);showOverlay();}}
+// The paste clipboard: Electron's, except on KDE Wayland, where the desktop gives Klipper's (desktop.clipboard).
+const electronClipboard={
+  save:async()=>Promise.all((await clipboard.read()).map(async item=>new ClipboardItem(Object.fromEntries(await Promise.all(item.types.map(async type=>[type,await item.getType(type)])))))),
+  put:text=>clipboard.writeText(text),
+  holds:async text=>await clipboard.readText()===text,
+  async restore(saved,text,pasted,skip){if(pasted)await new Promise(resolve=>setTimeout(resolve,250));if(skip?.aborted||await clipboard.readText()!==text)return;if(saved.length)await clipboard.write(saved);else clipboard.clear();},
+};
+
+// signal: the owner's abort; Cancel stops the paste before any key goes out (checked after the clipboard write and, on
+// Linux, after each KWin check). onPasted runs the moment the keys went out: from then on the paste stands. Returns then;
+// the restore runs on in the clipboard turn (Copy skips it) and reports its own failure, which never undoes the paste.
+async function insertText(text,context,signal,onPasted){
+  if(signal?.aborted)throw new Error('Cancelled.');
   if(!desktop)throw new Error('Native input unavailable. Transcript saved; use Copy.');
   if(!context?.window || context.window==='0' || isSensitive(context,store.state.settings))throw new Error('Target is unavailable or sensitive. Transcript saved; use Copy.');
   if(context.nativeContext===false&&process.platform==='linux')throw new Error('Wayland cannot verify focused field. Use explicit Paste from bar or Copy.');
-  const items=await clipboard.read();
-  const saved=await Promise.all(items.map(async item=>new ClipboardItem(Object.fromEntries(await Promise.all(item.types.map(async type=>[type,await item.getType(type)]))))));
-  await clipboard.writeText(text);
-  try{await desktop.paste(context);await new Promise(resolve=>setTimeout(resolve,250));}
-  finally{if(await clipboard.readText()===text){if(saved.length)await clipboard.write(saved);else clipboard.clear();}}
+  desktop.inputReady?.();
+  return clipboardTurn(async keep=>{
+    if(signal?.aborted)throw new Error('Cancelled.');
+    const board=desktop.clipboard??electronClipboard;
+    const saved=await board.save();
+    if(signal?.aborted)throw new Error('Cancelled.'); // nothing offered yet
+    // Before the keys (and on Linux at each check, the last right before V): the clipboard still holds these words.
+    const guard=async(target,limit)=>{if(!await board.holds(text,limit))throw new Error('Clipboard changed before paste. Transcript saved; use Copy.');return !!target&&isSensitive(target,store.state.settings);};
+    desktop.inputReady?.(); // again: the grant may have been revoked while this paste waited for its turn
+    // Copy takes the pending restore: skipped once Copy writes, run by Copy (undo) if its write fails.
+    const pending=pendingRestore={skip:new AbortController(),undo:()=>board.restore(saved,text,false)};
+    const restore=()=>board.restore(saved,text,pasted,pending.skip.signal).finally(()=>{if(pendingRestore===pending)pendingRestore=undefined;});
+    let failure,put=false,pasted=false;
+    try{await board.put(text);put=true;if(signal?.aborted)throw new Error('Cancelled.');await Promise.race([guard(),cancelled(signal)]);if(signal?.aborted)throw new Error('Cancelled.');await desktop.paste(context,guard,signal,()=>{pasted=true;});pasted=true;}
+    catch(error){failure=error;}
+    if(!failure){onPasted?.();keep(restore().catch(error=>clipboardTrouble(`Pasted, but the clipboard was not restored: ${error.message}`)));return;}
+    // A failed or timed-out write may still land: the clipboard may hold the words even when the restore found nothing.
+    try{await restore();if(!put)failure=new Error(`${failure.message} The clipboard may still hold the transcript.`);}
+    catch(error){const note=`The clipboard may still hold the transcript: ${error.message}`;clipboardTrouble(note);failure=new Error(`${failure.message} ${note}`);}
+    throw failure;
+  });
 }
 
 function learnAfterInsertion(text,context){
@@ -195,7 +248,7 @@ async function startRecording({destination='external',mode='dictation'}={}){
   if(!store.state.settings.modelPath)throw new Error('Choose a local speech model in Settings first.');
   const id=++sequence;
   clearInterval(correctionTimer);stopPending=false;setStatus('starting','Preparing microphone…');
-  let context;try{context=destination==='external'?await targetContext({selection:mode==='command'}):{};}catch(error){setStatus('idle',error.message);throw error;}
+  let context;try{context=destination==='external'?await targetContext({selection:mode==='command'}):{};}catch(error){if(id!==sequence)return;setStatus('idle',error.message);throw error;}
   if(id!==sequence)return;
   if(context.password){setStatus('idle','Sensitive field excluded.');throw new Error('Recording is disabled in this sensitive field.');}
   if(mode==='command'&&!context.selection && !(lastDictation&&Date.now()-lastDictation.at<60000)){setStatus('idle','Select text before using Command mode.');throw new Error('Select text to rewrite, or dictate first.');}
@@ -208,7 +261,9 @@ async function startRecording({destination='external',mode='dictation'}={}){
 function dropCapture(message){const id=recording?.id;++sequence;clearTimeout(releaseTimer);stopPending=false;recording=undefined;hub?.webContents.send('nuttype:capture',{action:'cancel',id});overlay?.hide();setStatus('idle',message);}
 
 function stopRecording(){if(status.phase==='starting'){stopPending=true;return;}if(recording&&status.phase==='recording'){setStatus('processing','Finishing recording…');hub.webContents.send('nuttype:capture',{action:'stop',id:recording.id});}}
-async function cancel(){if(meeting){send('nuttype:error','Use Stop meeting to save recording before leaving.');return;}++sequence;clearTimeout(releaseTimer);stopPending=false;recording=undefined;operation?.abort();operation=undefined;hub?.webContents.send('nuttype:capture',{action:'cancel'});await speech.cancel();setStatus('idle','Cancelled.');overlay?.hide();}
+// Speech work stops only while one of NutType's own transcriptions runs on it (ownSpeech), whatever the phase.
+async function cancel(){if(meeting){send('nuttype:error','Use Stop meeting to save recording before leaving.');return;}const ownWork=ownSpeech>0; // read before the abort below uncounts it
+++sequence;clearTimeout(releaseTimer);stopPending=false;recording=undefined;operation?.abort();operation=undefined;hub?.webContents.send('nuttype:capture',{action:'cancel'});if(ownWork)await speech.cancel();setStatus('idle','Cancelled.');overlay?.hide();}
 
 async function finishRecording(payload){
   if(!recording||payload.id!==recording.id)return {cancelled:true};
@@ -221,7 +276,7 @@ async function finishRecording(payload){
   try{
     {const plan=currentRoute();setStatus('processing',{sconnect:`Transcribing on ${plan.host} through sconnect…`,cloud:'Transcribing through cloud relay…',server:'Transcribing on speech server…'}[plan.kind]??'Transcribing on your model…');}
     const transcript=await transcribe(audio.samples.buffer,store.state.dictionary.map(x=>x.word),controller.signal);
-    if(current.id!==sequence||controller.signal.aborted)return {cancelled:true};
+    if(!owns(controller))return {cancelled:true};
     let result;
     if(current.mode==='command'){
       const source=current.context.selection||lastDictation.text;
@@ -230,7 +285,7 @@ async function finishRecording(payload){
       result={text,raw:source,command:transcript.text,warning:''};
     }else result=await processText(transcript.text,store.snapshot(),current.context,controller.signal,{cloud:consent.cloudFor()});
     if(transcript.warning&&!result.warning)result.warning=transcript.warning;
-    if(current.id!==sequence||controller.signal.aborted)return {cancelled:true};
+    if(!owns(controller))return {cancelled:true};
     if(!result.text.trim()){setStatus('idle','No words recognized. Audio recovery saved.');return {text:'',warning:'No words recognized.'};}
     let record;
     if(store.state.settings.historyDays>0){
@@ -240,36 +295,41 @@ async function finishRecording(payload){
     if(current.mode==='command')lastTransform=undefined;
     let destination;
     let warning=result.warning;
-    if(current.destination==='external'&&store.state.settings.autoPaste&&(current.mode!=='command'||current.context.selection)){try{await insertText(result.text,current.context);destination='external';if(current.mode==='dictation')learnAfterInsertion(result.text,current.context);}catch(error){warning=error.message;}}
-    else{hub.webContents.send('nuttype:transcript',{...result,destination:current.destination});if(current.destination!=='note')destination='draft';}
-    if(current.mode==='command'&&destination)lastTransform={original:result.raw,text:result.text,context:current.context,destination};
+    const done=where=>{destination=where;if(current.mode==='command')lastTransform={original:result.raw,text:result.text,context:current.context,destination};};
+    if(current.destination==='external'&&store.state.settings.autoPaste&&(current.mode!=='command'||current.context.selection)){try{warning=await insertText(result.text,current.context,controller.signal,()=>done('external'))||warning;if(current.mode==='dictation')learnAfterInsertion(result.text,current.context);}catch(error){warning=error.message;}}
+    else if(owns(controller)){hub.webContents.send('nuttype:transcript',{...result,destination:current.destination});if(current.destination!=='note')done('draft');}
+    // Cancelled before any paste: Cancel already reported; the transcript stays in history, nothing else changes.
+    if(!destination&&!owns(controller)){broadcast();return {cancelled:true};}
     removeAudio(recoveryFile);prune();broadcast();
-    setStatus('idle',warning||'Words ready.');
-    if(warning){showOverlay();send('nuttype:result',{...result,warning});}else overlay.hide();
+    if(owns(controller)){setStatus('idle',warning||'Words ready.');if(warning){showOverlay();send('nuttype:result',{...result,warning});}else overlay.hide();}
     return {...result,warning};
   }catch(error){
-    if(current.id===sequence){setStatus('idle',`${error.message} Recording saved for recovery.`);send('nuttype:result',{warning:error.message,recoveryFile});}
+    if(owns(controller)){setStatus('idle',`${error.message} Recording saved for recovery.`);send('nuttype:result',{warning:error.message,recoveryFile});}
     throw error;
-  }finally{if(controller.signal.aborted||current.id!==sequence)removeAudio(recoveryFile);if(recording?.id===current.id)recording=undefined;if(operation===controller)operation=undefined;}
+  }finally{if(controller.signal.aborted)removeAudio(recoveryFile);if(recording?.id===current.id)recording=undefined;if(owns(controller))operation=undefined;}
 }
 
 async function transformSelected(id,explicitText){
-  if(status.phase!=='idle')throw busyError('Finish current action first.');
   const transform=store.state.transforms.find(x=>x.id===id);if(!transform)throw new Error('Transform not found.');
-  const context=explicitText!==undefined?{}:await targetContext({selection:true});
-  if(context.password)throw new Error('Sensitive field excluded.');
-  const text=explicitText??(context.selection||(lastDictation&&Date.now()-lastDictation.at<60000?lastDictation.text:''));
-  if(!text)throw new Error('Select text to rewrite first.');
-  setStatus('rewriting',`${transform.name} runs locally…`);operation=new AbortController();showOverlay();
+  const controller=own('rewriting',`${transform.name} runs locally…`),{signal}=controller;let message='Ready.',hide=false;
   try{
-    const result=await rewrite(text,transform.prompt,store.state.settings,{signal:operation.signal});
+    const context=explicitText!==undefined?{}:await targetContext({selection:true});
+    if(context.password)throw new Error('Sensitive field excluded.');
+    const text=explicitText??(context.selection||(lastDictation&&Date.now()-lastDictation.at<60000?lastDictation.text:''));
+    if(!text)throw new Error('Select text to rewrite first.');
+    if(signal.aborted)throw new Error('Cancelled.');
+    showOverlay();
+    const result=await rewrite(text,transform.prompt,store.state.settings,{signal});
+    if(!owns(controller))throw new Error('Cancelled.');
     lastTransform=undefined;
-    let destination='transform';
-    if(explicitText===undefined&&store.state.settings.autoPaste&&context.selection){await insertText(result,context);destination='external';}
-    else if(explicitText===undefined){showHub();hub.webContents.send('nuttype:transcript',{text:result,destination:'draft'});destination='draft';}
-    lastTransform={original:text,text:result,context,destination};
-    setStatus('idle','Rewrite ready.');overlay.hide();return {text:result,original:text};
-  }finally{operation=undefined;if(status.phase==='rewriting')setStatus('idle','Ready.');broadcast();}
+    const done=destination=>{lastTransform={original:text,text:result,context,destination};};
+    let note;
+    if(explicitText===undefined&&store.state.settings.autoPaste&&context.selection)note=await insertText(result,context,signal,()=>done('external'));
+    else if(explicitText===undefined){showHub();hub.webContents.send('nuttype:transcript',{text:result,destination:'draft'});done('draft');}
+    else done('transform');
+    message=note||'Rewrite ready.';hide=!note;return {text:result,original:text};
+  }catch(error){message=error.message;throw error;}
+  finally{if(owns(controller)){operation=undefined;setStatus('idle',message);if(hide)overlay.hide();}broadcast();}
 }
 
 // A quick push-to-talk release stops after 250 ms (a second press latches hands-free); that stop is for its own recording only.
@@ -289,7 +349,10 @@ function shortcut(action,pressed){
     if(action==='command'){if(recording||status.phase==='starting')stopRecording();else await startRecording({mode:'command'});return;}
     if(action==='polish')await transformSelected('polish');
   };
-  attempt().catch(error=>{if(!error.busy)setStatus('idle',error.message);send('nuttype:error',error.message);});
+  // Owners write their own status. This writes only a refusal that started nothing: never after a Cancel (sequence moved),
+  // never over another owner (status busy).
+  const id=sequence;
+  attempt().catch(error=>{if(!error.busy&&id===sequence&&status.phase==='idle')setStatus('idle',error.message);send('nuttype:error',error.message);});
 }
 
 // A hold shortcut another key joined (Control+Super+E belongs to another shortcut or app): drop the recording its press started, never transcribe it.
@@ -492,13 +555,26 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
       const word=boundedString(input.word,'Correct spelling',200).trim(),alias=boundedString(input.alias,'Recognized spelling',200).trim();
       const error=collision(store.state,word);if(error)throw new Error(error);store.add('dictionary',{word,alias});broadcast();return true;
     }
-    case 'copy':await clipboard.writeText(boundedString(input.text,'Text',400000));return true;
+    // Copy wins over a paste's pending restore, but waits out its settle: a slow target app still reads the pasted words.
+    // KDE Wayland (KWin live): Klipper, with or without the desktop portal, never Electron's clipboard (no focus, no paste).
+    case 'copy':{
+      const text=boundedString(input.text,'Text',400000);if(!text)throw new Error('Nothing to copy.');
+      const board=desktop?.clipboard??(kwin?(ownKlipper??=(await import('./platform/linux.mjs')).sessionKlipper()):undefined),pending=pendingRestore;
+      pendingRestore=undefined;pending?.skip.abort();
+      await clipboardTurn(async()=>{
+        try{await (board?board.copy(text):clipboard.writeText(text));}
+        catch(error){const trouble=await pending?.undo().then(()=>undefined,failed=>failed);if(!trouble)throw error;const note=`The clipboard may still hold the transcript: ${trouble.message}`;clipboardTrouble(note);throw new Error(`${error.message} ${note}`);}
+      });
+      return true;
+    }
     case 'native-controls':{
       if(status.phase!=='idle'||meeting)throw new Error('Finish active recording or processing first.');
       if(input.undo?!lastTransform:!lastDictation)throw new Error(input.undo?'No rewrite to undo.':'No recent dictation.');
       if(lastDictation)send('nuttype:result',{text:lastDictation.text});hub.hide();showOverlay();setStatus('idle',input.undo?'Select rewritten text, then click Undo.':'Focus your writing field, then click Paste.');return true;
     }
-    case 'paste-last':if(!lastDictation)throw new Error('No recent dictation.');if(status.phase!=='idle'||meeting)throw new Error('Finish active recording or processing first.');{const context=await targetContext();if(process.platform==='linux')context.nativeContext=true;await insertText(lastDictation.text,context);return true;}
+    case 'paste-last':{if(!lastDictation)throw new Error('No recent dictation.');if(meeting)throw new Error('Finish active recording or processing first.');
+      const {text}=lastDictation;
+      await ownedPaste('Pasting…',async signal=>{const context=await targetContext();if(process.platform==='linux')context.nativeContext=true;return await insertText(text,context,signal)||'Pasted.';});return true;}
     case 'transform':return transformSelected(input.id,input.text);
     case 'undo-transform':{
       if(!lastTransform)throw new Error('No rewrite to undo.');
@@ -509,10 +585,13 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
         const text=boundedString(input.text,'Draft',400000);if(!text.endsWith(previous.text))throw new Error('Draft changed. Original words remain in History.');
         result={destination:'draft',text:text.slice(0,-previous.text.length)+previous.original};
       }else{
-        const context=await targetContext({selection:true});
-        if(process.platform==='linux')context.nativeContext=true;
-        else if(context.window!==previous.context.window||context.field!==previous.context.field||context.selection!==previous.text)throw new Error('Select unchanged rewritten text in its original field before undoing.');
-        await insertText(previous.original,context);result={destination:'external'};
+        await ownedPaste('Restoring original words…',async signal=>{
+          const context=await targetContext({selection:true});
+          if(process.platform==='linux')context.nativeContext=true;
+          else if(context.window!==previous.context.window||context.field!==previous.context.field||context.selection!==previous.text)throw new Error('Select unchanged rewritten text in its original field before undoing.');
+          return await insertText(previous.original,context,signal,()=>{if(lastTransform===previous)lastTransform=undefined;})||'Original words restored.';
+        });
+        broadcast();return {destination:'external'};
       }
       lastTransform=undefined;broadcast();return result;
     }
@@ -622,12 +701,14 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
 function createWindows(){
   const webPreferences={preload:path.join(root,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,backgroundThrottling:false};
   hub=new BrowserWindow({width:1180,height:820,minWidth:920,minHeight:640,title:'NutType',icon:appIcon,backgroundColor:'#f7f8f9',show:!testMode&&!startHidden,webPreferences});
-  overlay=new BrowserWindow({width:680,height:112,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,webPreferences});
+  // The KWin script matches this title (overlay.html carries the same).
+  overlay=new BrowserWindow({title:BAR_TITLE,width:680,height:112,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,webPreferences});
   overlay.setPosition(Math.round((requireScreen().width-680)/2),requireScreen().height-160);
   // Wayland clients cannot place or raise windows: no dock there (forced X11 and headless runs keep it), except on KDE,
-  // where a KWin script places it (src/platform/kwin.mjs). Plasma 5 lacks the KWin 6 script API: no dock there either.
+  // where a KWin script places it and the controls bar (src/platform/kwin.mjs), loaded now. Plasma 5 lacks the KWin 6
+  // script API: no dock there either.
   const wayland=process.platform==='linux'&&!['x11','headless'].includes(app.commandLine.getSwitchValue('ozone-platform'))&&(process.env.XDG_SESSION_TYPE==='wayland'||!!process.env.WAYLAND_DISPLAY);
-  if(wayland&&/(^|:)KDE(:|$)/.test(process.env.XDG_CURRENT_DESKTOP??'')&&Number(process.env.KDE_SESSION_VERSION)>=6)kwin=kwinDock({file:path.join(dataRoot(),'kwin-dock.js')});
+  if(wayland&&/(^|:)KDE(:|$)/.test(process.env.XDG_CURRENT_DESKTOP??'')&&Number(process.env.KDE_SESSION_VERSION)>=6){kwin=kwinDock({file:path.join(dataRoot(),'kwin-dock.js')});kwin.set(true).catch(error=>send('nuttype:error',`KWin scripting unavailable: ${error.message}`));}
   // Never focusable: the app the user types in keeps focus, so dictation pastes there. The KWin script matches this title.
   if(!wayland||kwin)floating=new BrowserWindow({title:DOCK_TITLE,width:6,height:48,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,hasShadow:false,webPreferences});
   for(const win of [hub,overlay,floating].filter(Boolean)){
@@ -701,7 +782,7 @@ else{
     tray.setContextMenu(Menu.buildFromTemplate([{label:'Open NutType',click:()=>showHub()},{label:'Start / stop dictation',click:()=>shortcut('toggle',true)},{label:'Scratchpad',click:()=>showHub('scratchpad')},{type:'separator'},{label:'Quit',click:()=>{app.isQuitting=true;app.quit();}}]));tray.on('click',()=>showHub());
     }
     speech.on('status',message=>{if(status.phase==='processing')setStatus('processing',message);});
-    if(!testMode){try{desktop=await createDesktop(bindings());desktop.on('pressed',action=>shortcut(action,true));desktop.on('released',action=>shortcut(action,false));desktop.on('cancelled',holdCancelled);desktop.on('warning',message=>send('nuttype:error',message));if(desktop.notice)send('nuttype:error',desktop.notice);}catch(error){send('nuttype:error',`Native shortcuts unavailable: ${error.message}`);}}
+    if(!testMode){try{desktop=await createDesktop(bindings(),{activeWindow:kwin?.query,persist:!!kwin,tokenFile:path.join(dataRoot(),'linux-input.json')});desktop.on('pressed',action=>shortcut(action,true));desktop.on('released',action=>shortcut(action,false));desktop.on('cancelled',holdCancelled);desktop.on('warning',message=>send('nuttype:error',message));if(desktop.notice)send('nuttype:error',desktop.notice);}catch(error){send('nuttype:error',`Native shortcuts unavailable: ${error.message}`);}}
     await relayHost.transition();broadcast();
     sconnect.start();
     // In-app update: released Windows portable exe and Linux AppImage only. The launcher path stays the same after a swap.
@@ -709,7 +790,13 @@ else{
     updater=new Updater({platform:process.platform,target:updateTarget,version:app.getVersion(),onChange:()=>broadcast(),onProgress:(bytes,size)=>send('nuttype:update-progress',{bytes,size})});updater.start();broadcast();
   }).catch(error=>{dialog.showErrorBox('NutType cannot start',error.message);app.quit();});
 }
-app.on('before-quit',event=>{if(meeting||status.phase!=='idle'){event.preventDefault();app.isQuitting=false;showHub(meeting?'meetings':undefined);send('nuttype:error','Stop recording or cancel current action before quitting. Your words stay recoverable.');return;}if(sconnect?.holdQuit(event,app))return;
+app.on('before-quit',event=>{if(clipboardQuit==='waiting'){event.preventDefault();return;}if(meeting||status.phase!=='idle'){event.preventDefault();app.isQuitting=false;showHub(meeting?'meetings':undefined);send('nuttype:error','Stop recording or cancel current action before quitting. Your words stay recoverable.');return;}
+  // A paste's settle and restore finish first, so the earlier clipboard comes back. Every step has its own limit (key
+  // calls 2 s each, the 2.5 s settle, Klipper 2 s a call; Cancel ends the checks), so the turn ends by itself: a key that
+  // answers late, its releases, the settle and the restore fit well inside the 10 s ceiling. Meanwhile further quits wait
+  // too and nothing new starts (quitting()); then only this final quit goes through.
+  if(clipboardPending&&!clipboardQuit){event.preventDefault();clipboardQuit='waiting';let timer;Promise.race([clipboardChain,new Promise(resolve=>{timer=setTimeout(resolve,10000);})]).then(()=>{clearTimeout(timer);clipboardQuit='done';app.quit();});return;}
+  if(sconnect?.holdQuit(event,app))return;
   // The dock's KWin script unloads before NutType exits; KWin is given 2 s at most, once.
   if(kwin?.holdQuit(event,app))return;
   app.isQuitting=true;relayHost?.quit();desktop?.close();speech.close();globalShortcut.unregisterAll();});

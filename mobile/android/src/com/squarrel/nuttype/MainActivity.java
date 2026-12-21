@@ -66,8 +66,7 @@ public final class MainActivity extends Activity {
     super.onCreate(saved);
     if(CrashActivity.pending(this)){handedOff=true;startActivity(new Intent(this,CrashActivity.class).putExtra(CrashActivity.NEXT,getIntent()));finish();return;}
     c=new Palette((getResources().getConfiguration().uiMode&Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES);
-    IntentFilter filter=new IntentFilter();filter.addAction(RecordingService.RESULT);filter.addAction(RecordingService.STATE);
-    if(Build.VERSION.SDK_INT>=33)registerReceiver(receiver,filter,Context.RECEIVER_NOT_EXPORTED);else registerReceiver(receiver,filter);
+    RecordingService.listeners.add(receiver);
     // sconnect status changes off screen (load at start, automatic sign-out, sign-in steps): redraw chip and card.
     SConnectApp.onChange(this,()->runOnUiThread(()->{if(isFinishing()||isDestroyed())return;
       // Signed in or out changed (sign-in saved before its pin, automatic sign-out): redraw so Sign in / Sign out / Choose follow.
@@ -694,5 +693,5 @@ public final class MainActivity extends Activity {
   void retry(){background(()->{File file=new File(getFilesDir(),"pending-recording.f32");byte[] bytes=new byte[(int)file.length()];try(DataInputStream input=new DataInputStream(new FileInputStream(file))){input.readFully(bytes);}JSONObject value=Relay.request(this,"/v1/dictate",bytes,"application/octet-stream");Data.append(this,"history",new JSONObject().put("text",value.optString("text")).put("at",System.currentTimeMillis()));file.delete();return "Recording recovered. Open History to copy words.";});}
   void saveDraft(){if(draft!=null)Data.prefs(this).edit().putString("draft",draft.getText().toString()).commit();}
   @Override protected void onPause(){if(handedOff){super.onPause();return;}if(resumed==this)resumed=null;if(updateNotice!=null)say(null);saveDraft();MicTest.cancel();micSample=null;if(micState!=null)micView("idle","");super.onPause();}
-  @Override protected void onDestroy(){if(handedOff){super.onDestroy();return;}SConnectApp.onChange(this,null);MicTest.cancel();unregisterReceiver(receiver);if(pairDialog!=null)pairDialog.dismiss();Data.endPairSession(pairSession);super.onDestroy();}
+  @Override protected void onDestroy(){if(handedOff){super.onDestroy();return;}SConnectApp.onChange(this,null);MicTest.cancel();RecordingService.listeners.remove(receiver);if(pairDialog!=null)pairDialog.dismiss();Data.endPairSession(pairSession);super.onDestroy();}
 }
