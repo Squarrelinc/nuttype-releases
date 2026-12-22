@@ -111,6 +111,7 @@ test('no words (quiet room, only fillers) say "No speech detected." and ask no m
   const server=await startRelay({store,speech:{request:async()=>({text:'',language:'en'})},port:0});t.after(()=>new Promise(resolve=>server.close(resolve)));
   const response=await fetch(`http://127.0.0.1:${server.address().port}/v1/dictate`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/octet-stream'},body:new Float32Array(1600).fill(.1)});
   const answer=await response.json();assert.deepEqual([response.status,answer.text,answer.warning],[200,'','No speech detected.']);
+  assert.equal(store.state.history.length,0,'no blank History entry');
 });
 test('relay rejects unauthorized and malformed audio; paired device gets real pipeline',async t=>{
   const store=new Store(temp(t));store.state.settings.cleanup='none';const token=pairDevice(store,'test phone');

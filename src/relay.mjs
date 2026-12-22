@@ -93,7 +93,7 @@ export function relayService({store,speech,onChange=()=>{}}){
         if(options){const transcript=await speech.request('transcribe',{...store.state.settings,...options,audio:samples.buffer});return ok({text:transcript.text,language:transcript.language,elapsedMs:transcript.elapsedMs});}
         const transcript=await speech.request('transcribe',{...store.state.settings,vocabulary:store.state.dictionary.map(x=>x.word),audio:samples.buffer});
         const result=await processText(transcript.text,store.snapshot(),{app:String(headers['x-nuttype-app']??'').slice(0,200)});
-        if(store.state.settings.historyDays>0)store.add('history',{...result,duration,source:device.name,language:transcript.language});
+        if(result.text.trim()&&store.state.settings.historyDays>0)store.add('history',{...result,duration,source:device.name,language:transcript.language});
         onChange();return ok(result);
       }catch(error){return {status:400,body:{error:error.message}};}
     },

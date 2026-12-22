@@ -2,7 +2,9 @@
 // behind a fake KWin: on KDE Wayland it types (no clipboard), and Cancel during a KWin check sends no key.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import { registerHooks } from 'node:module';
+import path from 'node:path';
 import { test } from 'node:test';
 import { tmpDir } from './sconnect-testkit.mjs';
 import { LinuxDesktop, klipperBoard } from '../src/platform/linux.mjs';
@@ -25,7 +27,7 @@ test.before(async () => {
     // cancelTestVerify: a first local request waits on it (the model hash) and only then sees a Cancel, like Speech's epoch.
     './core/speech.mjs': 'export class Speech{pending=[];epoch=0;on(){}request(){const epoch=this.epoch,verify=globalThis.cancelTestVerify,queue=()=>new Promise((_,reject)=>this.pending.push(reject));return verify?verify.then(()=>{if(this.epoch!==epoch)throw new Error("Cancelled.");return queue();}):queue();}async cancel(){this.epoch++;for(const reject of this.pending.splice(0))reject(new Error("Cancelled."));}close(){}}; export const discoverModels=()=>[];',
     './core/audio.mjs': 'export const validateAudio=()=>({samples:new Float32Array(16),duration:1,silent:false}),wav=()=>Buffer.alloc(0),readSavedWav=()=>{};',
-    './core/remote.mjs': 'export const transcribeAudio=async options=>globalThis.cancelTestLocal?{text:await options.local({})}:{text:"hello there"},serverOrigin=u=>u,routePlan=()=>({kind:"local"});',
+    './core/remote.mjs': 'export const transcribeAudio=async options=>globalThis.cancelTestLocal?{text:await options.local({})}:globalThis.cancelTestTranscript??{text:"hello there"},serverOrigin=u=>u,routePlan=()=>({kind:"local"});',
     './core/pipeline.mjs': 'export const processText=async text=>({text,raw:text,warning:""});',
     './core/llm.mjs': 'export const rewrite=async(...a)=>globalThis.cancelTestRewrite?globalThis.cancelTestRewrite(...a):"edited words",modelsAt=()=>{},localEndpoint=u=>u;',
   };
@@ -500,6 +502,24 @@ test('KDE: Cancel during a KWin query that never answers: the check ends at once
   assert.equal(await Promise.race([main.settled().then(() => 'done'), new Promise(resolve => setTimeout(() => resolve('stuck'), 3000))]), 'done');
   assert.ok(performance.now() - start < 1000, `${Math.round(performance.now() - start)} ms`);
   assert.deepEqual(keys, []);
+});
+
+test('Retry of a saved recording: no words keeps the audio and adds nothing; with words it is recovered, then deleted', async t => {
+  globalThis.cancelTestDir = tmpDir(t);
+  const name = 'pending.f32', folder = path.join(globalThis.cancelTestDir, 'audio'), sent = [], history = [];
+  t.after(() => { delete globalThis.cancelTestTranscript; });
+  const store = { ...pastingStore(), add: (_collection, item) => history.push(item) }; store.state.settings.historyDays = 30;
+  main.setup({ store, hub: windowOf(sent), overlay: windowOf(sent), consent: { cloudFor: () => undefined } }); main.setStatus('idle', '');
+  fs.mkdirSync(folder, { recursive: true }); fs.writeFileSync(path.join(folder, name), Buffer.alloc(64));
+  const drafts = () => sent.filter(([channel]) => channel === 'nuttype:transcript').length;
+  for (const [transcript, warning] of [[{ text: '' }, 'No speech detected. Audio kept.'], [{ text: ' ', warning: 'Used local model.' }, 'Used local model. No speech detected. Audio kept.']]) {
+    globalThis.cancelTestTranscript = transcript;
+    assert.deepEqual(await main.invoke('recovery-retry', { name }), { text: '', warning });
+    assert.deepEqual([fs.existsSync(path.join(folder, name)), history.length, drafts(), main.status.phase], [true, 0, 0, 'idle']);
+  }
+  delete globalThis.cancelTestTranscript;
+  assert.equal((await main.invoke('recovery-retry', { name })).text, 'hello there');
+  assert.deepEqual([fs.existsSync(path.join(folder, name)), history.length, drafts()], [false, 1, 1]);
 });
 
 // Quit last: once quit begins, this main stays quitting.

@@ -37,3 +37,13 @@ test('android: an empty transcript reaches the user as an error', () => {
   // The bubble toasts any non-empty error.
   assert.match(read(path.join(root, 'src/com/squarrel/nuttype/BubbleService.java')), /if\(error!=null&&!error\.isEmpty\(\)\)\{Toast\.makeText/);
 });
+
+test('android: a retry without words keeps the saved audio and adds no History entry', () => {
+  const retry = read(path.join(root, 'src/com/squarrel/nuttype/MainActivity.java')).match(/^  void retry\(\)\{.*$/m)[0];
+  const at = part => { const index = retry.indexOf(part); assert.ok(index > 0, `${part} missing`); return index; };
+  const empty = at('if(text.trim().isEmpty())return "No speech detected. Audio kept.');
+  assert.ok(empty < at('Data.append(this,"history"') && at('Data.append(this,"history"') < at('if(file.lastModified()==saved)file.delete()'));
+  // A newer recording saved at the same path during a slow retry is not this retry's to delete.
+  assert.ok(at('long saved=file.lastModified()') < at('readFully'));
+  assert.equal(retry.split('file.delete()').length, 2, 'one guarded delete');
+});
