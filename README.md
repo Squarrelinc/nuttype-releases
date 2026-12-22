@@ -92,7 +92,7 @@ On KDE Plasma Wayland, NutType types the transcript into the target window, one 
 
 Copy in NutType goes to Klipper. If Klipper is not running, Copy says so.
 
-In a KDE Wayland session without that KWin integration (Plasma 5, or NutType started with `--ozone-platform=x11`), Paste is refused: it would go through the clipboard. Use Copy there.
+In a KDE Wayland session without that KWin integration (Plasma 5, or NutType started with `--ozone-platform=x11`), Paste is refused: it would go through the clipboard. Use Copy there; it writes the clipboard directly, not through Klipper.
 
 Other Wayland desktops do not expose the active window or text field through this integration. Enable keyboard input portal permission in Settings. Choose Paste latest in hub, focus writing field, then click Paste on floating bar. For native Undo rewrite, select unchanged rewritten text in original field, then click Undo on bar. Native paste remains unverified. Copy stays available when target cannot be verified.
 

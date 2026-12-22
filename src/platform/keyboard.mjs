@@ -112,7 +112,7 @@ export class KeyMonitor {
   }
   // False when no keyboard is readable: the caller keeps its other shortcut route.
   start(bindings) {
-    if (!this.scan()) return false;
+    if (!this.scan()) { this.close(); return false; } // a pedal or pad alone may be open
     this.chords.bind(bindings, this.held());
     // Non-blocking reads on a timer: a blocking read would hold a libuv pool thread per keyboard. Rescan for hotplug every 2 s.
     let ticks = 0; this.timer = setInterval(() => { if (++ticks % 100 === 0) this.scan(); this.poll(); }, 20); this.timer.unref?.();

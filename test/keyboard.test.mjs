@@ -82,6 +82,12 @@ test('monitor reads keyboard nodes, skips other devices and drops vanished ones'
     monitor.poll(); assert.deepEqual(fired, ['pressed dictate']);
     monitor.drop('event3'); assert.deepEqual(fired, ['pressed dictate', 'released dictate'], 'unplugged keyboard releases its keys');
     monitor.close();
+    // Only a pedal readable: start refuses and closes what it opened.
+    const pedal = path.join(root, 'pedal'); fs.mkdirSync(path.join(pedal, 'event7/device/capabilities'), { recursive: true }); fs.writeFileSync(path.join(pedal, 'event7/device/capabilities/key'), mask([CTRL]));
+    const alone = new KeyMonitor(() => {}, { dev, sys: pedal }), opened = [], close = fs.closeSync;
+    const open = fs.openSync; fs.openSync = (...args) => { const fd = open(...args); opened.push(fd); return fd; }; fs.closeSync = fd => { opened.splice(opened.indexOf(fd), 1); close(fd); };
+    try { assert.equal(alone.start({}), false); assert.deepEqual([alone.devices.size, opened.length], [0, 0], 'no file left open'); }
+    finally { fs.openSync = open; fs.closeSync = close; alone.close(); }
     assert.equal(new KeyMonitor(() => {}, { dev, sys: path.join(root, 'none') }).start({ dictate: 'Control+Super' }), false, 'nothing readable: caller keeps the portal');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

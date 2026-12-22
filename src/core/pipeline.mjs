@@ -10,8 +10,10 @@ export async function processText(raw, state, context = {}, signal, { cloud } = 
   const safeContext=isSensitive(context,settings)?{}:context;
   const exact=snippets.find(item=>item.trigger.trim().toLocaleLowerCase()===raw.replace(/[.!?]$/,'').trim().toLocaleLowerCase());
   if(exact)return {text:exact.expansion,raw,category,warning:''};
+  if(settings.cleanup!=='none')text=lightCleanup(text);
+  // No words (quiet room, or only fillers): nothing for a model to clean up or transform.
+  if(!text)return {text:'',raw,category,warning:'No speech detected.'};
   if(settings.cleanup!=='none') {
-    text=lightCleanup(text);
     if(cloud){
       const style=settings.appStyles[safeContext.app]??settings.styles[category];
       try{text=await cloud({level:settings.cleanup,language:settings.language,category,style,dictation:text,spellings:spellingList(dictionary)},signal);}

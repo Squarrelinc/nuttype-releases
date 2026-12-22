@@ -214,7 +214,8 @@ export class LinuxDesktop extends EventEmitter {
     const first=before===undefined?read(true):before;
     // Every wait comes before the target check: after it, nothing is awaited until the first key.
     const version=await Promise.race([this.kwinVersion(),cancelled]).catch(error=>{if(signal?.aborted)throw error;});
-    if(!version||older(version,KWIN_TYPES))throw new Error('KDE Plasma 6.6.6 or later is needed for NutType to type (older KWin types wrong or missing characters). Transcript saved; use Copy.');
+    if(!version)throw new Error('NutType cannot read the KDE Plasma version, so it cannot tell whether typing works here. Transcript saved; use Copy.');
+    if(older(version,KWIN_TYPES))throw new Error('KDE Plasma 6.6.6 or later is needed for NutType to type (older KWin types wrong or missing characters). Transcript saved; use Copy.');
     if(stickyKeys())throw new Error('Sticky Keys is on: transcript saved, use Copy.');
     if(!first)throw unknown();
     for(const end=performance.now()+KEY_WAIT;;await wait(20)){

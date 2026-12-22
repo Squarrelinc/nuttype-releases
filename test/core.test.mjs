@@ -1,3 +1,4 @@
+import http from 'node:http';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -93,6 +94,23 @@ test('processing preserves exact snippet expansion and surfaces missing semantic
   const state=defaults();state.settings.cleanup='medium';state.snippets=[{id:'x',trigger:'my link',expansion:'https://example.com/Exact'}];
   const result=await processText('my link.',state);assert.equal(result.text,'https://example.com/Exact');assert.equal(result.raw,'my link.');
   state.settings.styles.other='very casual';const embedded=await processText('hey my link',state);assert.equal(embedded.text,'hey https://example.com/Exact');assert.match(embedded.warning,/not configured/);
+});
+test('no words (quiet room, only fillers) say "No speech detected." and ask no model; a transcript over 12,000 words still says so',async t=>{
+  let asked=0;const model=http.createServer((_req,res)=>{asked++;res.end('{}');});await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve));t.after(()=>model.close());
+  const state=defaults();Object.assign(state.settings,{llmUrl:`http://127.0.0.1:${model.address().port}/v1`,llmModel:'x',autoTransform:'polish'});state.transforms=[{id:'polish',name:'Polish',prompt:'Polish'}];
+  const cloud=async()=>{asked++;return 'x';};
+  for(const cleanup of ['none','light','medium','high'])for(const raw of ['',' \n',...(cleanup==='none'?[]:['um, uh'])])for(const options of [undefined,{cloud}]){
+    state.settings.cleanup=cleanup;const result=await processText(raw,state,{},undefined,options);
+    assert.deepEqual([result.text,result.raw,result.warning],['',raw,'No speech detected.'],`${cleanup}: ${JSON.stringify(raw)}`);
+  }
+  assert.equal(asked,0);
+  state.settings.autoTransform='';state.settings.cleanup='medium';const long=await processText('word '.repeat(12001),state);
+  assert.equal(long.warning,'Rewrite needs text of at most 12,000 words.');assert.equal(long.text.split(' ').length,12001);assert.equal(asked,0);
+  // A phone's dictation: audio above the silence limit, but the speech model hears no words.
+  const store=new Store(temp(t)),token=pairDevice(store,'test phone');Object.assign(store.state.settings,state.settings);
+  const server=await startRelay({store,speech:{request:async()=>({text:'',language:'en'})},port:0});t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const response=await fetch(`http://127.0.0.1:${server.address().port}/v1/dictate`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/octet-stream'},body:new Float32Array(1600).fill(.1)});
+  const answer=await response.json();assert.deepEqual([response.status,answer.text,answer.warning],[200,'','No speech detected.']);
 });
 test('relay rejects unauthorized and malformed audio; paired device gets real pipeline',async t=>{
   const store=new Store(temp(t));store.state.settings.cleanup='none';const token=pairDevice(store,'test phone');

@@ -248,9 +248,10 @@ test('KDE typing: refused while KDE Sticky Keys is on (read every run, as KConfi
 
 test('KDE typing: KWin before 6.6.6 types wrong or missing characters (6.4: a US keymap, 6.5: the active layout only, 6.6.0 to 6.6.5: Caps Lock and layout cleared), so nothing is typed there; the version is asked once',async()=>{
   const OLD=/^Error: KDE Plasma 6\.6\.6 or later is needed for NutType to type \(older KWin types wrong or missing characters\)\. Transcript saved; use Copy\.$/;
-  for(const kwin of ['6.4.5','6.5.6','6.6.0','6.6.5','5.27.11','6.6','6.x.0',null]){ // null: KWin does not answer
+  const UNREAD=/^Error: NutType cannot read the KDE Plasma version, so it cannot tell whether typing works here\. Transcript saved; use Copy\.$/;
+  for(const [kwin,error] of [...['6.4.5','6.5.6','6.6.0','6.6.5','5.27.11'].map(v=>[v,OLD]),...['6.6','6.x.0',null].map(v=>[v,UNREAD])]){ // null: KWin does not answer
     const {desktop,sent}=typist({active:EDITOR},{kwin});
-    for(const text of ['zeit','café 你好'])await assert.rejects(desktop.type(text,{window:EDITOR.id}),OLD,`${kwin}: ${text}`);
+    for(const text of ['zeit','café 你好'])await assert.rejects(desktop.type(text,{window:EDITOR.id}),error,`${kwin}: ${text}`);
     assert.deepEqual(sent,[],String(kwin));
   }
   for(const kwin of ['6.6.6','6.7.0','6.10.0','7.0.0']){
