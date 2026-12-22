@@ -40,7 +40,8 @@ const S = {
   open503: ['read', c => isOpen(c) && json(503, { error: 'offline' }), { ok: /tailscale/, opens: 2, fallback: 1 }],
   open504: ['read', c => isOpen(c) && json(504, {}), { ok: /tailscale/, opens: 2, fallback: 1 }],
   openNet: ['read', c => isOpen(c) && 'destroy', { ok: /tailscale/, opens: 2, fallback: 1 }],
-  openTimeout: ['read', c => isOpen(c) && hang(c), { ok: /tailscale/, opens: 2, fallback: 1, maxMs: 4000 }],
+  // maxMs: under 2 x sessionMs (6000 ms), what two opens that ignored openMs would take; slow shared runners took ~4.6 s.
+  openTimeout: ['read', c => isOpen(c) && hang(c), { ok: /tailscale/, opens: 2, fallback: 1, maxMs: 5800 }],
   open401: ['read', c => isOpen(c) && json(401, { error: 'sign-in' }), { ok: /tailscale/, opens: 1, fallback: 1, signIn: true }],
   // 401 whose body breaks mid-read: the status is known, so it stays a sign-in refusal (no retry), not a transport failure.
   open401Broken: ['read', c => isOpen(c) && (c.res.writeHead(401, { 'content-type': 'application/json', 'content-length': '200' }), c.res.write('{"error":"si'), setTimeout(() => c.res.socket.destroy(), 50), 'gone'), { ok: /tailscale/, opens: 1, fallback: 1, signIn: true }],
@@ -64,7 +65,7 @@ const S = {
   cancelAfterOpen: ['read:-1', null, { err: /Cancelled/, opens: 1, claims: 0, deletes: 1, fallback: 0 }],
   cancelAfter503: ['read:-1', c => isOpen(c) && json(503, {}), { err: /HTTP 503/, opens: 1, fallback: 0 }],
   // Reply trickles one byte every 300 ms: no per-read timeout fires, only the session's hard deadline ends it.
-  drip: ['read', c => isClaim(c) && (c.res.writeHead(200, { 'content-type': 'application/octet-stream' }), c.res.flushHeaders(), new Promise(resolve => { const t = setInterval(() => c.res.write(Buffer.of(0)), 300); c.res.on('close', () => { clearInterval(t); resolve('gone'); }); })), { err: /./, opens: 2, claims: 2, deletes: 2, fallback: 0, maxMs: 8000 }],
+  drip: ['read', c => isClaim(c) && (c.res.writeHead(200, { 'content-type': 'application/octet-stream' }), c.res.flushHeaders(), new Promise(resolve => { const t = setInterval(() => c.res.write(Buffer.of(0)), 300); c.res.on('close', () => { clearInterval(t); resolve('gone'); }); })), { err: /./, opens: 2, claims: 2, deletes: 2, fallback: 0, maxMs: 12000 }], // ~2 x sessionMs; without the hard deadline it never ends
   // The upload is cut after its first bytes: a write route sends one cleanup, never retries, never falls back.
   uploadCut: ['bigwrite', null, { err: /./, opens: 1, claims: 1, deletes: 1, fallback: 0 }],
   // Cancel lands while the claim connection starts: no body byte goes out, the write never reaches the host.

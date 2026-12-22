@@ -57,12 +57,14 @@ test('dock script adopts the controls bar too: kept above, bottom-center of the 
 });
 
 test('query script names the active window, as strings, and counts NutType\'s own dock and bar as none',()=>{
-  const dock=fakeWindow(1,DOCK_TITLE,6,48),bar=fakeWindow(1,BAR_TITLE,680,112),editor=fakeWindow(2,'Editor',800,600),hub=fakeWindow(1,'NutType',800,600);
+  const dock=fakeWindow(1,DOCK_TITLE,6,48),bar=fakeWindow(1,BAR_TITLE,680,112),editor=fakeWindow(2,'Editor',800,600),hub=fakeWindow(1,'NutType',800,600),xterm=fakeWindow(3,'Terminal',800,600,{x11:true});
   const ask=active=>{const kwin=fakeKwin([dock,bar,editor,hub],{value:{x:0,y:0,width:1000,height:1000}});kwin.workspace.activeWindow=active;vm.runInNewContext(queryScript(1,':1.9','n0nce'),kwin);return kwin.reports;};
   const head=[':1.9',REPORT.path,REPORT.iface,REPORT.member,'n0nce'];
-  assert.deepEqual(ask(editor),[[...head,String(editor.internalId),'2','class-2','Editor']]);
-  assert.deepEqual(ask(hub),[[...head,String(hub.internalId),'1','class-1','NutType']]);
-  for(const w of [dock,bar,null])assert.deepEqual(ask(w),[[...head,'','','','']]);
+  assert.deepEqual(ask(editor),[[...head,String(editor.internalId),'2','class-2','Editor','wayland']]);
+  assert.deepEqual(ask(hub),[[...head,String(hub.internalId),'1','class-1','NutType','wayland']]);
+  // An XWayland window: KWin names its class X11Window.
+  assert.deepEqual(ask(xterm),[[...head,String(xterm.internalId),'3','class-3','Terminal','x11']]);
+  for(const w of [dock,bar,null])assert.deepEqual(ask(w),[[...head,'','','','','']]);
   // A title that changed since the last activation: the query reads it now.
   editor.caption='Password manager';assert.equal(ask(editor)[0][8],'Password manager');
 });
@@ -118,11 +120,11 @@ test('kwinDock: a session bus that throws at once rejects cleanly and leaves no 
 test('kwinDock query: the active window now, from KWin only, with its own nonce; checked; nothing left behind',async t=>{
   const file=scratch(t),dir=path.dirname(file);let active=fakeWindow(2,'notes.txt',800,600),sender=KWIN;
   const bus=queryBus({active:()=>active,sender:()=>sender}),kwin=kwinDock({file,pid:9,bus,callLimit:100});
-  assert.deepEqual(await kwin.query(),{id:String(active.internalId),pid:2,app:'class-2',title:'notes.txt'});
+  assert.deepEqual(await kwin.query(),{id:String(active.internalId),pid:2,app:'class-2',title:'notes.txt',x11:false});
   assert.equal(bus.sent.at(-1).type,dbus.MessageType.METHOD_RETURN);
   // Fresh each time: a new window or a new title shows at once.
   active.caption='Password manager';assert.equal((await kwin.query()).title,'Password manager');
-  active=null;assert.deepEqual(await kwin.query(),{id:'',pid:0,app:'',title:''});
+  active=null;assert.deepEqual(await kwin.query(),{id:'',pid:0,app:'',title:'',x11:false});
   // Each query script is unloaded and its file removed, in the background (poll: a slow runner takes longer than 10 ms).
   for(let i=0;i<200&&(fs.readdirSync(dir).length||bus.calls.filter(c=>c[0]==='unloadScript').length<3);i++)await new Promise(resolve=>setTimeout(resolve,5));
   const loads=bus.calls.filter(c=>c[0]==='loadScript'),unloads=bus.calls.filter(c=>c[0]==='unloadScript').map(c=>c[1]);
@@ -139,14 +141,15 @@ test('kwinDock query: KWin replaced (new owner) or a bad answer never yields a t
   const moved=queryBus({active:()=>active,owner:()=>owner}),kwin=kwinDock({file:scratch(t),pid:9,bus:moved,callLimit:100});
   owner=':1.99';await assert.rejects(kwin.query(),/KWin did not answer/);
   // A stray answer with no matching nonce: refused, handled.
-  const stray=new dbus.Message({type:dbus.MessageType.METHOD_CALL,serial:1,sender:KWIN,path:REPORT.path,interface:REPORT.iface,member:REPORT.member,signature:'sssss',body:['nope','','','','']});
+  const stray=new dbus.Message({type:dbus.MessageType.METHOD_CALL,serial:1,sender:KWIN,path:REPORT.path,interface:REPORT.iface,member:REPORT.member,signature:'ssssss',body:['nope','','','','','']});
   assert.equal(moved.handlers[0](stray),true);assert.equal(moved.sent.at(-1).errorName,'org.freedesktop.DBus.Error.AccessDenied');
   assert.equal(moved.handlers[0]({...stray,path:'/elsewhere'}),false);
   // From KWin but malformed: none.
   const id=String(active.internalId);
-  for(const bad of [a=>[a[0],'not-a-uuid',...a.slice(2)],a=>[a[0],id,'12x',...a.slice(3)],a=>[...a.slice(0,3),'a'.repeat(257),a[4]],a=>[...a.slice(0,4),'b'.repeat(4097)],a=>[a[0],'',...a.slice(2)]]){
+  for(const bad of [a=>[a[0],'not-a-uuid',...a.slice(2)],a=>[a[0],id,'12x',...a.slice(3)],a=>[...a.slice(0,3),'a'.repeat(257),...a.slice(4)],a=>[...a.slice(0,4),'b'.repeat(4097),a[5]],a=>[a[0],'',...a.slice(2)],
+    a=>[...a.slice(0,5),'X11'],a=>[...a.slice(0,5),''],a=>a.slice(0,5)]){
     const k=kwinDock({file:scratch(t),pid:9,bus:queryBus({active:()=>active,body:bad}),callLimit:100});
-    assert.deepEqual(await k.query(),{id:'',pid:0,app:'',title:''});
+    assert.deepEqual(await k.query(),{id:'',pid:0,app:'',title:'',x11:false});
   }
 });
 

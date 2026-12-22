@@ -4,8 +4,9 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LinuxDesktop } from '../src/platform/linux.mjs';
+import { LinuxDesktop, keysym, typable, capsLock, klipperBoard, stickyKeys } from '../src/platform/linux.mjs';
 import { kwinDock } from '../src/platform/kwin.mjs';
+import { KeyMonitor, EVENT_SIZE } from '../src/platform/keyboard.mjs';
 import { fakeWindow, queryBus } from './kwin-fakes.mjs';
 import { fakeKlipper } from './klipper-fakes.mjs';
 test('portal session requests supply both tokens and subscribe before method call',async()=>{
@@ -16,50 +17,318 @@ test('portal session requests supply both tokens and subscribe before method cal
   assert.match(options.handle_token.value,/^nuttype_[a-f0-9]+$/);assert.match(options.session_handle_token.value,/^nuttype_[a-f0-9]+_session$/);assert.equal(result.session_handle.value,'/session/test');
 });
 
-// A LinuxDesktop without a session bus: portal calls go to the fakes given.
-function desktopWith(fields){
+// KDE settings read by typing (Sticky Keys): a folder of their own, whatever desktop runs the tests.
+const CONFIG=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-config-'));test.after(()=>fs.rmSync(CONFIG,{recursive:true,force:true}));
+process.env.XDG_CONFIG_HOME=path.join(CONFIG,'user');process.env.XDG_CONFIG_DIRS=path.join(CONFIG,'system');
+// A LinuxDesktop without a session bus: portal calls go to the fakes given. KWin answers its version (kwin).
+function desktopWith(fields,kwin='6.8.3'){
   const desktop=Object.assign(Object.create(LinuxDesktop.prototype),{closed:[]},fields);
-  desktop.signals=new EventEmitter();
-  desktop.bus={getProxyObject:async(_name,handle)=>({getInterface:()=>({Close:async()=>{desktop.closed.push(handle);},on:(name,listener)=>desktop.signals.on(`${handle} ${name}`,listener)})})};
+  desktop.signals=new EventEmitter();desktop.versionAsks=0;
+  desktop.bus={getProxyObject:async(_name,handle)=>({getInterface:()=>({Close:async()=>{desktop.closed.push(handle);},on:(name,listener)=>desktop.signals.on(`${handle} ${name}`,listener)})}),
+    call:async message=>{assert.equal(message.member,'supportInformation');desktop.versionAsks++;if(!kwin)throw new Error('no answer');return {body:[`Version\n=======\nKWin version: ${kwin}\nQt Version: 6.10.1\n`]};}};
   return desktop;
 }
 const EDITOR={id:'{0b3e6c1a-1111-4222-8333-444455556666}',pid:5,app:'org.example.Editor',title:'notes.txt'};
 const CHAT={id:'{0b3e6c1a-1111-4222-8333-777777777777}',pid:6,app:'org.example.Chat',title:'chat'};
-// KDE fake: activeWindow asks "KWin" (here: the variable) each time; keys records Ctrl (29) and V (47); onKey may move focus.
-function kde(state,onKey=()=>{}){
-  const keys=[];
-  const desktop=desktopWith({activeWindow:async()=>{if(state.fail)throw new Error('KWin did not answer.');return state.active;},remoteSession:'/session/1',
-    remote:{NotifyKeyboardKeycode:async(_s,_o,code,down)=>{keys.push([code,down]);onKey(code,down);}}});
-  return {desktop,keys};
+// A keyboard the real KeyMonitor reads: a fake evdev node (sysfs capabilities and an event file). press(code,value)
+// queues a key event, read at the monitor's next read; KWin's fake input never shows there, as on a real desktop.
+const KEYS=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-typing-keys-'));test.after(()=>fs.rmSync(KEYS,{recursive:true,force:true}));
+const CTRL=29,ALT=56,ALTGR=100,SHIFT=42,SUPER=125,RSUPER=126,ESC=1;
+let keyboards=0;
+// quiet: ms before a keyboard just opened, or one that lost events, counts as known (0: at once). node(name,readable)
+// adds another keyboard (a later monitor.scan() finds it); raw(type,code,value,name) queues any event.
+function keyboard(emit=()=>{},bindings={},quiet=0){
+  const root=path.join(KEYS,`k${keyboards++}`),sys=path.join(root,'sys'),dev=path.join(root,'dev');
+  const node=(name,readable=true,mask='2000000000000000 200100060000002\n')=>{fs.mkdirSync(path.join(sys,name,'device/capabilities'),{recursive:true});fs.writeFileSync(path.join(sys,name,'device/capabilities/key'),mask); // default: Escape, Control, A, Z, Space, Super
+    if(readable)fs.writeFileSync(path.join(dev,name),'');};
+  fs.mkdirSync(dev,{recursive:true});node('event0');
+  const monitor=new KeyMonitor(emit,{dev,sys,quiet});assert.equal(monitor.start(bindings),true);clearInterval(monitor.timer);
+  const raw=(type,code,value,name='event0')=>{const b=Buffer.alloc(EVENT_SIZE);b.writeUInt16LE(type,EVENT_SIZE-8);b.writeUInt16LE(code,EVENT_SIZE-6);b.writeInt32LE(value,EVENT_SIZE-4);fs.appendFileSync(path.join(dev,name),b);};
+  const press=(code,value=1,name)=>raw(1,code,value,name);
+  // Unplugged: the node goes away, and the monitor's next read of it fails.
+  const unplug=(name='event0')=>{fs.rmSync(path.join(sys,name),{recursive:true});fs.rmSync(path.join(dev,name));monitor.drop(name);};
+  return {monitor,press,raw,node,unplug};
 }
+// KDE typing fake: activeWindow asks "KWin" (here: the variable) each time and counts the asks; sent records every
+// [keysym, down] through the portal; onKey may move focus, abort or press a key (press). keyboard false: none readable.
+// No session bus and no keycode method: any clipboard call or Ctrl+V would throw.
+function typist(state,{onKey=()=>{},caps=false,keyboard:readable=true,emit,bindings,quiet,kwin}={}){
+  const sent=[],{monitor,press,raw,node,unplug}=readable?keyboard(emit,bindings,quiet):{};state.queries=0;
+  const desktop=desktopWith({activeWindow:async()=>{state.queries++;if(state.fail)throw new Error('KWin did not answer.');return state.active;},remoteSession:'/session/1',
+    keys:monitor,caps:()=>caps,remote:{NotifyKeyboardKeysym:async(_s,_o,sym,down)=>{sent.push([sym,down]);onKey(sym,down,sent,press);}}},kwin);
+  return {desktop,sent,press,raw,node,unplug,monitor};
+}
+// The text the keysyms type: one character per key-down.
+const typedOf=sent=>sent.filter(([,down])=>down).map(([sym])=>String.fromCodePoint(sym>=0x01000000?sym-0x01000000:sym)).join('');
+const downs=sent=>sent.filter(([,down])=>down).length;
 
-test('KDE: context names the window KWin reports now; paste refuses once the active window changed, as on Windows',async()=>{
-  const state={active:EDITOR},{desktop,keys}=kde(state);
-  const context=await desktop.context();
-  assert.deepEqual(context,{app:'org.example.Editor',title:'notes.txt',window:EDITOR.id,nativeContext:true});
-  state.active=CHAT;await assert.rejects(desktop.paste(context),/^Error: Target changed\. Transcript saved\.$/);assert.deepEqual(keys,[]);
-  // No active window: refused.
-  state.active={id:'',pid:0,app:'',title:''};assert.equal((await desktop.context()).window,'0');await assert.rejects(desktop.paste(context),/Target changed/);
-  // KWin does not answer (gone, replaced, bus lost): context unverified, paste refused, never a stale target.
-  state.fail=true;assert.equal((await desktop.context()).nativeContext,false);await assert.rejects(desktop.paste(context),/Cannot confirm the target window: KWin did not answer\./);
-  // Same window: Ctrl+V through the portal session.
-  state.fail=false;state.active=EDITOR;await desktop.paste(context);
-  assert.deepEqual(keys,[[29,1],[47,1],[47,0],[29,0]]);
+test('keysyms: printable ASCII and Latin-1 as themselves, every other code point as its Unicode keysym; control runs become one space',()=>{
+  for(const [c,sym] of [[' ',0x20],['A',0x41],['~',0x7e],['\u00a0',0xa0],['é',0xe9],['ÿ',0xff],['Ā',0x1000100],['€',0x10020ac],['—',0x1002014],['你',0x1004f60],['\uffff',0x100ffff]])
+    assert.equal(keysym(c.codePointAt(0)),sym,c);
+  assert.equal(typable('one\ntwo\r\n\tthree\u0000four\u007f\u0085five'),'one two three four five');
+  assert.equal(typable('plain text'),'plain text');
 });
 
-test('KDE: focus moving while Ctrl goes down stops before V; Ctrl is still released',async()=>{
-  const state={active:EDITOR},{desktop,keys}=kde(state,(code,down)=>{if(code===29&&down)state.active=CHAT;});
-  const context=await desktop.context();
-  await assert.rejects(desktop.paste(context),/Target changed/);
-  assert.deepEqual(keys,[[29,1],[29,0]]);
+test('KDE: context names the window KWin reports now',async()=>{
+  const state={active:EDITOR},{desktop}=typist(state);
+  assert.deepEqual(await desktop.context(),{app:'org.example.Editor',title:'notes.txt',window:EDITOR.id,nativeContext:true});
+  state.active={id:'',pid:0,app:'',title:''};assert.equal((await desktop.context()).window,'0');
+  // KWin does not answer (gone, replaced, bus lost): context unverified.
+  state.fail=true;assert.equal((await desktop.context()).nativeContext,false);
+  assert.equal(desktop.types,true);assert.equal(desktopWith({}).types,false,'without KWin: Ctrl+V and Electron\'s clipboard, as before');
 });
 
-test('KDE: a title that turns sensitive after recording started is checked again before paste',async()=>{
-  const state={active:EDITOR},{desktop,keys}=kde(state),blocked=w=>/password/i.test(`${w.app} ${w.title}`);
-  const context=await desktop.context();
-  state.active={...EDITOR,title:'Password manager'};
-  await assert.rejects(desktop.paste(context,blocked),/sensitive/);assert.deepEqual(keys,[]);
-  state.active=EDITOR;await desktop.paste(context,blocked);assert.equal(keys.length,4);
+test('KDE typing: each character goes out as its keysym, down then up, after one check; line breaks and tabs as spaces; no Ctrl, no V, no clipboard',async()=>{
+  const state={active:EDITOR},{desktop,sent}=typist(state);
+  await desktop.type('Hi, café 你好\n\tok',{window:EDITOR.id});
+  assert.equal(typedOf(sent),'Hi, café 你好 ok');
+  assert.deepEqual(sent.slice(0,4),[[0x48,1],[0x48,0],[0x69,1],[0x69,0]]);
+  assert.deepEqual(sent.slice(18,22),[[0x1004f60,1],[0x1004f60,0],[0x100597d,1],[0x100597d,0]]);
+  assert.ok(sent.every(([sym],i)=>i%2===0||sent[i-1][0]===sym),'every down has its up next');
+  assert.ok(!sent.some(([sym])=>sym===0xff0d||sym===0xff09),'no Return, no Tab');
+  assert.equal(state.queries,2,'before the first key and after the last');
+});
+
+test('KDE typing: refused before the first key for characters beyond U+FFFF, non-ASCII in an XWayland window, a changed, silent or sensitive target, or no grant',async()=>{
+  const X11={...EDITOR,x11:true},blocked=w=>/password/i.test(`${w.app} ${w.title}`);
+  for(const [text,state,reason,extra={}] of [
+    ['thumbs 👍 up',{active:EDITOR},/^Error: NutType cannot type emoji or other characters beyond U\+FFFF on KDE\. Transcript saved; use Copy\.$/],
+    ['math 𝔸',{active:EDITOR},/beyond U\+FFFF/],
+    ['café',{active:X11},/^Error: This app runs under XWayland, which takes plain ASCII typing only\. Transcript saved; use Copy\.$/],
+    ['line\u00a0space',{active:X11},/XWayland/],
+    ['hello',{active:CHAT},/^Error: Target changed\. Transcript saved\.$/],
+    ['hello',{active:EDITOR,fail:true},/^Error: Cannot confirm the target window: KWin did not answer\. Transcript saved\.$/],
+    ['hello',{active:{...EDITOR,title:'Password manager'}},/sensitive/],
+    ['hello',{active:EDITOR},/^Error: Enable desktop input permission/,{remoteSession:undefined}],
+  ]){
+    const {desktop,sent}=typist(state);Object.assign(desktop,extra);
+    await assert.rejects(desktop.type(text,{window:EDITOR.id},blocked),reason,text);
+    assert.deepEqual(sent,[],text);
+  }
+  // Plain ASCII, line breaks included, still types into an XWayland window.
+  const {desktop,sent}=typist({active:X11});await desktop.type('Plain ASCII!\nok',{window:EDITOR.id});assert.equal(typedOf(sent),'Plain ASCII! ok');
+});
+
+test('KDE typing: the target is checked again every 20 characters; a change, a silent KWin or a sensitive title stops typing there',async()=>{
+  const text='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWX'; // 50
+  let state={active:EDITOR},{desktop,sent}=typist(state);
+  await desktop.type(text,{window:EDITOR.id});assert.equal(typedOf(sent),text);assert.equal(state.queries,4,'before characters 1, 21 and 41, and after the last');
+  // Focus moving during the last characters: all typed, and reported.
+  state={active:EDITOR};({desktop,sent}=typist(state,{onKey:(_sym,down,all)=>{if(down&&downs(all)===45)state.active=CHAT;}}));
+  await assert.rejects(desktop.type(text,{window:EDITOR.id}),/^Error: Stopped: target changed after 50 characters\. Transcript saved\.$/);
+  for(const change of [s=>{s.active=CHAT;},s=>{s.fail=true;},s=>{s.active={...EDITOR,title:'Password manager'};}]){
+    state={active:EDITOR};({desktop,sent}=typist(state,{onKey:(_sym,down,all)=>{if(down&&downs(all)===25)change(state);}}));
+    await assert.rejects(desktop.type(text,{window:EDITOR.id},w=>/password/i.test(w.title)),/^Error: Stopped: target changed after 40 characters\. Transcript saved\.$/);
+    assert.equal(typedOf(sent),text.slice(0,40));assert.deepEqual(sent.at(-1),[0x4e,0],'the last character (N) is released');
+  }
+});
+
+test('KDE typing: Cancel stops at once, mid-text or during a check that never answers; the character down is released',async()=>{
+  const text='abcdefghijklmnopqrstuvwxyz',abort=new AbortController();
+  let {desktop,sent}=typist({active:EDITOR},{onKey:(_sym,down,all)=>{if(down&&downs(all)===7)abort.abort();}});
+  await assert.rejects(desktop.type(text,{window:EDITOR.id},()=>false,abort.signal),/^Error: Cancelled\.$/);
+  assert.equal(typedOf(sent),'abcdefg');assert.deepEqual(sent.at(-1),[0x67,0]);
+  // The check before character 21 never answers: Cancel ends it within moments, nothing more goes out.
+  const stall=new AbortController(),state={active:EDITOR};({desktop,sent}=typist(state));
+  const answer=desktop.activeWindow;desktop.activeWindow=async()=>{if(state.queries===1){state.queries++;setTimeout(()=>stall.abort(),30);return new Promise(()=>{});}return answer();};
+  const start=performance.now();
+  await assert.rejects(desktop.type(text,{window:EDITOR.id},()=>false,stall.signal),/^Error: Cancelled\.$/);
+  assert.ok(performance.now()-start<500,`${Math.round(performance.now()-start)} ms`);assert.equal(typedOf(sent),text.slice(0,20));
+});
+
+const HELD=/^Error: A key is held, or NutType cannot tell yet, so typing could run shortcuts\. Transcript saved; use Copy\.$/;
+const UNKNOWN=/^Error: NutType cannot read every keyboard or device with a Ctrl, Alt, Shift or Super key( \([a-z0-9, ]+\))?, so typing could run shortcuts\. Transcript saved; use Copy\.$/;
+const CAPS=58,MENU=127,KEY_A=30;
+test('KDE typing: waits for held keys to go up (at most 2 s), any key, since any may act as a modifier (Caps Lock as Ctrl); refused when the keyboard cannot be read',async()=>{
+  // Control+Super still held from hold-to-talk: typing starts once both are up.
+  let {desktop,sent,press}=typist({active:EDITOR});press(CTRL);press(SUPER);
+  setTimeout(()=>{press(SUPER,0);press(CTRL,0);},150);let start=performance.now();
+  await desktop.type('hello',{window:EDITOR.id});
+  assert.ok(performance.now()-start>=140,`${Math.round(performance.now()-start)} ms`);assert.equal(typedOf(sent),'hello');
+  // Never released: refused after about 2 s, no keys. Caps Lock (Ctrl under ctrl:nocaps) and a letter count too.
+  for(const code of [CAPS,KEY_A,CTRL]){
+    ({desktop,sent,press}=typist({active:EDITOR}));press(code);start=performance.now();
+    await assert.rejects(desktop.type('hello',{window:EDITOR.id}),HELD,String(code));
+    const took=performance.now()-start;assert.ok(took>=1900&&took<3000,`${Math.round(took)} ms`);assert.deepEqual(sent,[]);
+  }
+  // No readable keyboard (no udev rule): a held Ctrl would be unseen, so no typing at all.
+  ({desktop,sent}=typist({active:EDITOR},{keyboard:false}));
+  await assert.rejects(desktop.type('hello',{window:EDITOR.id}),UNKNOWN);assert.deepEqual(sent,[]);
+});
+
+test('KDE typing: a key pressed while it waits refuses; a keyboard that lost events or was just connected waits until quiet, and refuses while a key repeats; an unreadable keyboard refuses',async()=>{
+  // Ctrl held from the shortcut; while NutType waits, A is tapped (Ctrl+A reached the app): refused, no keys.
+  let {desktop,sent,press,raw,node,monitor}=typist({active:EDITOR});press(CTRL);
+  setTimeout(()=>{press(KEY_A);press(KEY_A,0);press(CTRL,0);},100);
+  await assert.rejects(desktop.type('hello',{window:EDITOR.id}),/^Error: A key was pressed before typing began, so typing could run shortcuts\. Transcript saved; use Copy\.$/);
+  assert.deepEqual(sent,[]);
+  // Ctrl held, then the keyboard lost events (SYN_DROPPED): Ctrl's auto-repeat still shows it, so refused after 2 s.
+  ({desktop,sent,press,raw}=typist({active:EDITOR},{quiet:150}));await new Promise(resolve=>setTimeout(resolve,200));
+  press(CTRL);monitor=desktop.keys;monitor.keyState();raw(0,3,0);
+  const repeat=setInterval(()=>press(CTRL,2),33);
+  let start=performance.now();
+  try{await assert.rejects(desktop.type('hello',{window:EDITOR.id}),HELD);}finally{clearInterval(repeat);}
+  assert.ok(performance.now()-start>=1900,`${Math.round(performance.now()-start)} ms`);assert.deepEqual(sent,[]);
+  // Lost events and then quiet (nothing held): typing waits out the quiet time, then types.
+  ({desktop,sent,raw}=typist({active:EDITOR},{quiet:300}));await new Promise(resolve=>setTimeout(resolve,350));
+  raw(0,3,0);start=performance.now();await desktop.type('ok',{window:EDITOR.id});
+  assert.ok(performance.now()-start>=280,`${Math.round(performance.now()-start)} ms`);assert.equal(typedOf(sent),'ok');
+  // A keyboard connected later (found by the 2 s rescan): its keys are unknown until it stays quiet.
+  ({desktop,sent,node,monitor}=typist({active:EDITOR},{quiet:300}));await new Promise(resolve=>setTimeout(resolve,350));
+  node('event1');monitor.scan();start=performance.now();await desktop.type('ok',{window:EDITOR.id});
+  assert.ok(performance.now()-start>=280,`${Math.round(performance.now()-start)} ms`);assert.equal(typedOf(sent),'ok');
+  // A second keyboard NutType may not read: one readable keyboard does not speak for it.
+  ({desktop,sent,node,monitor}=typist({active:EDITOR}));node('event2',false);monitor.scan();
+  await assert.rejects(desktop.type('hello',{window:EDITOR.id}),UNKNOWN);assert.deepEqual(sent,[]);
+});
+
+test('KDE typing: a keyboard connected before or during typing is seen by the next read, no rescan needed; a pedal with only modifier keys counts too',async()=>{
+  const COMBINED=n=>new RegExp(`^Error: Stopped: a key you pressed may have combined with the typed text after ${n} characters\\. Transcript saved\\.$`);
+  const PEDAL='2000000000000000 100040020000000\n'; // Control, Shift, Alt, Super only
+  // Connected mid-text (it may hold Ctrl, unseen): unknown, so typing stops before the next character.
+  let {desktop,sent,node}=typist({active:EDITOR},{quiet:300,onKey:(_sym,down,all)=>{if(!down&&downs(all)===2)node('event1');}});
+  await new Promise(resolve=>setTimeout(resolve,350));
+  await assert.rejects(desktop.type('vvvvv',{window:EDITOR.id}),COMBINED(2));assert.equal(typedOf(sent),'vv');
+  // Connected after start, before typing: typing waits out its quiet time.
+  ({desktop,sent,node}=typist({active:EDITOR},{quiet:300}));await new Promise(resolve=>setTimeout(resolve,350));
+  node('event1');let start=performance.now();await desktop.type('ok',{window:EDITOR.id});
+  assert.ok(performance.now()-start>=280,`${Math.round(performance.now()-start)} ms`);assert.equal(typedOf(sent),'ok');
+  // A foot pedal's Ctrl, pressed mid-text: stopped.
+  let press;({desktop,sent,node,press}=typist({active:EDITOR},{onKey:(_sym,down,all,keys)=>{if(!down&&downs(all)===3)keys(CTRL,1,'event4');}}));
+  node('event4',true,PEDAL);
+  await assert.rejects(desktop.type('vvvvv',{window:EDITOR.id}),COMBINED(3));assert.equal(typedOf(sent),'vvv');
+  // A pedal NutType may not read: refused.
+  ({desktop,sent,node}=typist({active:EDITOR}));node('event4',false,PEDAL);
+  await assert.rejects(desktop.type('hello',{window:EDITOR.id}),/^Error: NutType cannot read every keyboard or device with a Ctrl, Alt, Shift or Super key \(event4\), so typing/);assert.deepEqual(sent,[]);
+});
+
+test('KDE typing: a device remapped to gain a modifier key after start is read again before typing and every 20 characters',async()=>{
+  const COMBINED=n=>new RegExp(`^Error: Stopped: a key you pressed may have combined with the typed text after ${n} characters\\. Transcript saved\\.$`);
+  const VOLUME='e000000000000 0\n',PEDAL='2000000000000000 100040020000000\n';
+  // Remapped before typing (EVIOCSKEYCODE, udev hwdb: same node, new capabilities): opened at the first read.
+  let {desktop,sent,node,press}=typist({active:EDITOR},{onKey:(_sym,down,all,keys)=>{if(!down&&downs(all)===3)keys(CTRL,1,'event7');}});
+  node('event7',true,VOLUME);desktop.keyState();node('event7',true,PEDAL);
+  await assert.rejects(desktop.type('vvvvv',{window:EDITOR.id}),COMBINED(3));assert.equal(typedOf(sent),'vvv');
+  // Remapped mid-text: opened at the next check (character 21), then its Ctrl stops typing.
+  const text='v'.repeat(30);
+  ({desktop,sent,node}=typist({active:EDITOR},{onKey:(_sym,down,all,keys)=>{if(!down&&downs(all)===3)node('event7',true,PEDAL);if(!down&&downs(all)===24)keys(CTRL,1,'event7');}}));
+  node('event7',true,VOLUME);desktop.keyState();
+  await assert.rejects(desktop.type(text,{window:EDITOR.id}),COMBINED(24));assert.equal(typedOf(sent),'v'.repeat(24));
+});
+
+test('KDE typing: refused while KDE Sticky Keys is on (read every run, as KConfig reads kaccessrc); never changed',async()=>{
+  const user=path.join(CONFIG,'user'),system=path.join(CONFIG,'system'),write=(dir,text)=>{fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,'kaccessrc'),text);};
+  try{
+    write(user,'[Keyboard]\nStickyKeys=true\nStickyKeysLatch=true\n');
+    let {desktop,sent}=typist({active:EDITOR});
+    await assert.rejects(desktop.type('vvv',{window:EDITOR.id}),/^Error: Sticky Keys is on: transcript saved, use Copy\.$/);assert.deepEqual(sent,[]);
+    assert.equal(fs.readFileSync(path.join(user,'kaccessrc'),'utf8'),'[Keyboard]\nStickyKeys=true\nStickyKeysLatch=true\n','setting untouched');
+    write(user,'[Keyboard]\nStickyKeys=false\n');await desktop.type('vvv',{window:EDITOR.id});assert.equal(typedOf(sent),'vvv','turned off: the next run types');
+  }finally{fs.rmSync(user,{recursive:true,force:true});fs.rmSync(system,{recursive:true,force:true});}
+  // KConfig's reading: no file or entry is off (KDE's default); the user's file over the system one; [$i] is final.
+  // Relative to the working folder: a drive letter's ':' (C:\…) would split XDG_CONFIG_DIRS on Windows.
+  const env=(u,sys)=>{const root=fs.mkdtempSync('.nuttype-kaccess-');if(u!==undefined)write(path.join(root,'u'),u);if(sys!==undefined)write(path.join(root,'s'),sys);
+    try{return stickyKeys({XDG_CONFIG_HOME:path.join(root,'u'),XDG_CONFIG_DIRS:path.join(root,'s')});}finally{fs.rmSync(root,{recursive:true,force:true});}};
+  assert.equal(env(),false);assert.equal(env('[General]\nStickyKeys=true\n'),false,'another group');
+  // Fails safe: any value but empty or a clear false is on.
+  for(const v of ['true','on','yes','1','True','2','enabled','$HOME'])assert.equal(env(`[Keyboard]\nStickyKeys=${v}\n`),true,v);
+  for(const v of ['false','0','off','','no','No','OFF'])assert.equal(env(`[Keyboard]\nStickyKeys=${v}\n`),false,v);
+  assert.equal(env(undefined,'[Keyboard]\nStickyKeys=true\n'),true,'system default');
+  assert.equal(env('[Keyboard]\nStickyKeys=false\n','[Keyboard]\nStickyKeys=true\n'),false,'user over system');
+  assert.equal(env('[Keyboard]\nStickyKeys=false\n','[Keyboard]\nStickyKeys[$i]=true\n'),true,'immutable system entry');
+  assert.equal(env('[Keyboard]\nStickyKeys=false\n','[Keyboard][$i]\nStickyKeys=true\n'),true,'immutable system group');
+  assert.equal(env('[Keyboard]\r\nStickyKeys = true\r\n'),true,'CRLF, spaces');
+  // Any [$…] option on the key counts ($e: shell expansion), and one with i is final; any other [ line ends the group.
+  assert.equal(env('[Keyboard]\nStickyKeys[$e]=true\n'),true,'[$e]');
+  assert.equal(env('[Keyboard]\nStickyKeys=false\n','[Keyboard]\nStickyKeys[$ie]=true\n'),true,'[$ie] final');
+  assert.equal(env('[Keyboard]\nStickyKeys=true\n[Keyboard][Other]\nStickyKeys=false\n'),true,'nested group ends [Keyboard]');
+  assert.equal(env('[Keyboard][Other]\nStickyKeys=true\n'),false,'nested group is not [Keyboard]');
+  assert.equal(env('[Keyboard]\nStickyKeys=true\n[Keyboard] x\nStickyKeys=false\n'),true,'odd header ends it too');
+});
+
+test('KDE typing: KWin before 6.6.6 types wrong or missing characters (6.4: a US keymap, 6.5: the active layout only, 6.6.0 to 6.6.5: Caps Lock and layout cleared), so nothing is typed there; the version is asked once',async()=>{
+  const OLD=/^Error: KDE Plasma 6\.6\.6 or later is needed for NutType to type \(older KWin types wrong or missing characters\)\. Transcript saved; use Copy\.$/;
+  for(const kwin of ['6.4.5','6.5.6','6.6.0','6.6.5','5.27.11','6.6','6.x.0',null]){ // null: KWin does not answer
+    const {desktop,sent}=typist({active:EDITOR},{kwin});
+    for(const text of ['zeit','café 你好'])await assert.rejects(desktop.type(text,{window:EDITOR.id}),OLD,`${kwin}: ${text}`);
+    assert.deepEqual(sent,[],String(kwin));
+  }
+  for(const kwin of ['6.6.6','6.7.0','6.10.0','7.0.0']){
+    const {desktop,sent}=typist({active:EDITOR},{kwin});
+    await desktop.type('zeit',{window:EDITOR.id});await desktop.type(' café 你好',{window:EDITOR.id});
+    assert.equal(typedOf(sent),'zeit café 你好',kwin);assert.equal(desktop.versionAsks,1,'asked once');
+  }
+});
+
+test('KDE typing: focus that moves while KWin is slow to give its version sends no key (every wait comes before the target check)',async()=>{
+  const state={active:EDITOR},{desktop,sent}=typist(state),call=desktop.bus.call;
+  let answer;desktop.bus.call=message=>new Promise(resolve=>{answer=()=>resolve(call(message));});
+  const typing=desktop.type('café',{window:EDITOR.id});
+  await new Promise(resolve=>setTimeout(resolve,50));state.active=CHAT;answer();
+  await assert.rejects(typing,/^Error: Target changed\. Transcript saved\.$/);assert.deepEqual(sent,[]);
+});
+
+test('KDE typing: a key pressed while KWin is slow to give its version refuses, even one already released (Ctrl+A selects the text typing would replace; Tab moves field)',async()=>{
+  for(const codes of [[CTRL,KEY_A],[15]]){
+    const {desktop,sent,press}=typist({active:EDITOR}),call=desktop.bus.call;
+    let answer;desktop.bus.call=message=>new Promise(resolve=>{answer=()=>resolve(call(message));});
+    const typing=desktop.type('café',{window:EDITOR.id});
+    await new Promise(resolve=>setTimeout(resolve,50));for(const code of codes)press(code);for(const code of codes)press(code,0);answer();
+    await assert.rejects(typing,/^Error: A key was pressed before typing began, so typing could run shortcuts\. Transcript saved; use Copy\.$/,String(codes));
+    assert.deepEqual(sent,[]);
+  }
+});
+
+test('KDE typing: any modifier press once typing began stops it, even one released before the next read, after the last key, or a lost keyboard; never retyped',async()=>{
+  const COMBINED=n=>new RegExp(`^Error: Stopped: a key you pressed may have combined with the typed text after ${n} characters\\. Transcript saved\\.$`);
+  let desktop,sent;
+  // Pressed and released between two reads (a quick Ctrl tap): still seen, from the event queue.
+  for(const code of [CTRL,ALT,ALTGR,SHIFT,SUPER,CAPS,MENU,KEY_A]){
+    ({desktop,sent}=typist({active:EDITOR},{onKey:(_sym,down,all,press)=>{if(down&&downs(all)===5){press(code);press(code,0);}}}));
+    await assert.rejects(desktop.type('hello world',{window:EDITOR.id}),COMBINED(5),String(code));assert.equal(typedOf(sent),'hello');
+  }
+  // During the last character: reported after it, not hidden.
+  ({desktop,sent}=typist({active:EDITOR},{onKey:(_sym,down,all,press)=>{if(down&&downs(all)===5){press(CTRL);press(CTRL,0);}}}));
+  await assert.rejects(desktop.type('hello',{window:EDITOR.id}),COMBINED(5));assert.equal(typedOf(sent),'hello');
+  // Held from character 5 on.
+  ({desktop,sent}=typist({active:EDITOR},{onKey:(_sym,down,all,press)=>{if(!down&&downs(all)===5)press(SHIFT);}}));
+  await assert.rejects(desktop.type('hello world',{window:EDITOR.id}),COMBINED(5));assert.equal(typedOf(sent),'hello');
+  // The keyboard unplugged mid-text: modifiers unknown from then on.
+  let unplug;({desktop,sent,unplug}=typist({active:EDITOR},{onKey:(_sym,down,all)=>{if(!down&&downs(all)===3)unplug();}}));
+  await assert.rejects(desktop.type('hello',{window:EDITOR.id}),COMBINED(3));assert.equal(typedOf(sent),'hel');
+});
+
+test('KDE typing: an Escape read by the modifier check (Cancel) sends no further key',async()=>{
+  // The read before each key also runs shortcuts: Escape there aborts, and the key after it must not go out.
+  const abort=new AbortController();
+  const {desktop,sent}=typist({active:EDITOR},{bindings:{cancel:'Escape'},emit:(event,action)=>{if(event==='pressed'&&action==='cancel')abort.abort();},
+    onKey:(_sym,down,all,press)=>{if(!down&&downs(all)===1)press(ESC);}});
+  await assert.rejects(desktop.type('av',{window:EDITOR.id},()=>false,abort.signal),/^Error: Cancelled\.$/);
+  assert.equal(typedOf(sent),'a');
+});
+
+test('KDE typing: Caps Lock on (LED) sends ASCII letters inverted, so they arrive as written; other characters unchanged',async()=>{
+  const {desktop,sent}=typist({active:EDITOR},{caps:true});
+  await desktop.type('Ab c1é Ü',{window:EDITOR.id});
+  assert.equal(typedOf(sent),'aB C1é Ü');
+});
+
+// LED folders are named like input3::capslock, which Windows cannot create.
+test('Caps Lock LED from sysfs: any keyboard\'s capslock LED on counts; other LEDs and a missing folder do not',{skip:process.platform==='win32'&&'sysfs LED names hold "::"'},t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-leds-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const led=(name,value)=>{fs.mkdirSync(path.join(dir,name),{recursive:true});fs.writeFileSync(path.join(dir,name,'brightness'),`${value}\n`);};
+  led('input3::numlock',1);led('input3::capslock',0);assert.equal(capsLock(dir),false);
+  led('input7::capslock',1);assert.equal(capsLock(dir),true);
+  assert.equal(capsLock(path.join(dir,'missing')),false);
+});
+
+test('KDE typing: a key call that never answers stops within its limit; that key is released',async()=>{
+  const {desktop,sent}=typist({active:EDITOR});
+  desktop.remote={NotifyKeyboardKeysym:(_s,_o,sym,down)=>{sent.push([sym,down]);return down&&downs(sent)===3?new Promise(()=>{}):Promise.resolve();}};
+  const start=performance.now();
+  await assert.rejects(desktop.type('hello',{window:EDITOR.id}),/^Error: Stopped: desktop input did not answer after 2 characters\. Transcript saved\.$/);
+  assert.ok(performance.now()-start<4500,`${Math.round(performance.now()-start)} ms`);
+  assert.deepEqual(sent,[[0x68,1],[0x68,0],[0x65,1],[0x65,0],[0x6c,1],[0x6c,0]]);
 });
 
 test('Other Wayland desktops: context unverified as before; paste needs the permission',async()=>{
@@ -127,39 +396,36 @@ test('restore at start and a grant from Settings never overlap, and a late resto
   assert.equal(p.desktop.remoteSession,'/session/2');assert.equal(p.desktop.readToken(),'token-new');
 });
 
-// The real KWin query (src/platform/kwin.mjs) behind LinuxDesktop, on a fake KWin; keys records the window each key reached.
-// events: unloads and keys in order, each key with the files still on disk and its time.
+// The real KWin query (src/platform/kwin.mjs) behind LinuxDesktop, on a fake KWin; sent records the window each key reached.
 function kdeLive(t,options=()=>({})){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-linux-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const state={editor:fakeWindow(5,'notes.txt',800,600),chat:fakeWindow(6,'chat',800,600)};state.active=state.editor;
-  const keys=[],events=[],given=options(state),unload=given.unload??(async()=>{});
-  const bus=queryBus({active:()=>state.active,...given,unload:script=>{events.push('unload');return unload(script);}});
+  const state={editor:fakeWindow(5,'notes.txt',800,600),chat:fakeWindow(6,'chat',800,600),term:fakeWindow(7,'terminal',800,600,{x11:true})};state.active=state.editor;
+  const sent=[],given=options(state),bus=queryBus({active:()=>state.active,...given});
   const kwin=kwinDock({file:path.join(dir,'kwin-dock.js'),pid:9,bus,callLimit:5000});
-  const desktop=desktopWith({activeWindow:kwin.query,remoteSession:'/session/1',remote:{NotifyKeyboardKeycode:async(_s,_o,code,down)=>{
-    keys.push([code,down,state.active.caption]);events.push({code,down,files:fs.readdirSync(dir),at:performance.now()});}}});
-  return {state,desktop,keys,events,bus};
+  const desktop=desktopWith({activeWindow:kwin.query,remoteSession:'/session/1',keys:keyboard().monitor,caps:()=>false,remote:{NotifyKeyboardKeysym:async(_s,_o,sym,down)=>{
+    sent.push([sym,down,state.active.caption]);given.onKey?.(sent);}}});
+  return {state,desktop,sent};
 }
-// Replaces fs functions for one test; slow ones wait, as a busy disk would.
-function patchFs(t,patches){const saved=patches.map(([object,name,fn])=>[object,name,object[name]]);for(const [object,name,fn] of patches)object[name]=fn(object[name]);t.after(()=>{for(const [object,name,fn] of saved)object[name]=fn;});}
 
-test('KDE: a slow query-script unload never delays V; focus moving during that cleanup cannot catch the paste',async t=>{
-  let unloads=0,keys;
-  // The second query's unload (inside Ctrl) lasts until V is out (at most 2 s), then focus moves to the chat. A V that
-  // waited for the unload would reach the chat. No fixed delay, so a slow runner cannot change the outcome.
-  const vOut=()=>keys.some(([code,down])=>code===47&&down===0);
-  const live=kdeLive(t,state=>({unload:async()=>{if(++unloads===2){for(let i=0;i<400&&!vOut();i++)await new Promise(resolve=>setTimeout(resolve,5));state.active=state.chat;}}}));
-  const {desktop}=live;keys=live.keys;
-  const context=await desktop.context();
-  await desktop.paste(context);
-  assert.deepEqual(keys,[[29,1,'notes.txt'],[47,1,'notes.txt'],[47,0,'notes.txt'],[29,0,'notes.txt']]);
+test('KDE typing through the real KWin query: every key reaches the window checked; focus moving mid-text stops at the next check',async t=>{
+  const text='The quick brown fox jumps over the lazy dog.';
+  let {desktop,sent}=kdeLive(t);
+  await desktop.type(text,await desktop.context());
+  assert.equal(typedOf(sent),text);assert.ok(sent.every(([,,caption])=>caption==='notes.txt'));
+  ({desktop,sent}=kdeLive(t,state=>({onKey:all=>{if(downs(all)===30)state.active=state.chat;}})));
+  await assert.rejects(desktop.type(text,await desktop.context()),/Stopped: target changed after 40 characters/);
+  assert.equal(downs(sent),40);
 });
 
-test('KDE: KWin stalling while Ctrl is down: refused within about 500 ms, Ctrl released',async t=>{
-  let runs=0;const {desktop,keys}=kdeLive(t,()=>({run:()=>++runs===3?'stall':undefined}));
-  const context=await desktop.context(),start=performance.now();
-  await assert.rejects(desktop.paste(context),/Cannot confirm the target window/);
-  assert.ok(performance.now()-start<1500,`${performance.now()-start} ms`);
-  assert.deepEqual(keys.map(([code,down])=>[code,down]),[[29,1],[29,0]]);
+test('KDE typing through the real KWin query: an XWayland window takes ASCII only; KWin stalling mid-text stops within its limit',async t=>{
+  let {state,desktop,sent}=kdeLive(t);state.active=state.term;
+  const context=await desktop.context();
+  await assert.rejects(desktop.type('naïve',context),/XWayland/);assert.deepEqual(sent,[]);
+  await desktop.type('plain',context);assert.equal(typedOf(sent),'plain');
+  let runs=0;({desktop,sent}=kdeLive(t,()=>({run:()=>++runs===3?'stall':undefined})));
+  const start=performance.now();
+  await assert.rejects(desktop.type('abcdefghijklmnopqrstuvwxyz',await desktop.context()),/Stopped: target changed after 20 characters/);
+  assert.ok(performance.now()-start<3500,`${Math.round(performance.now()-start)} ms`);
 });
 
 // Portal requests through the real request(): codes[method] is the portal's response code.
@@ -189,96 +455,15 @@ test('outside KDE Wayland the grant stays per session, as before: no persist, no
   await assert.rejects(desktop.enableInput('token-1'),/cannot restore/);
 });
 
-test('KDE: V goes out before the final check\'s cleanup starts (no file removal or unload in between)',async t=>{
-  const {desktop,keys,events,bus}=kdeLive(t);
-  await desktop.paste(await desktop.context());
-  const v=events.findIndex(e=>e.code===47&&e.down===1),loads=bus.calls.filter(c=>c[0]==='loadScript');
-  assert.equal(keys.length,4);assert.equal(loads.length,3);
-  assert.ok(events[v].files.includes(path.basename(loads[2][1])),'the final query file is still on disk when V goes down');
-  assert.ok(events.slice(0,v).filter(e=>e==='unload').length<=2,'the final query is not unloaded before V');
-  await new Promise(resolve=>setTimeout(resolve,20));assert.equal(events.filter(e=>e==='unload').length,3);
-});
-
-test('KDE: a slow query-script write inside Ctrl is cut at 500 ms; Ctrl released',async t=>{
-  let writes=0;const slow=()=>++writes===3;
-  patchFs(t,[[fs.promises,'writeFile',write=>async(...args)=>{if(String(args[0]).includes('-query-')&&slow())await new Promise(resolve=>setTimeout(resolve,800));return write(...args);}],
-    [fs,'writeFileSync',write=>(...args)=>{if(String(args[0]).includes('-query-')&&slow()){const end=Date.now()+800;while(Date.now()<end);}return write(...args);}]]);
-  const {desktop,events}=kdeLive(t);
-  await assert.rejects(desktop.paste(await desktop.context()),/Cannot confirm the target window/);
-  const [down,up]=events.filter(e=>e.code===29);
-  assert.deepEqual([down.down,up.down],[1,0]);assert.ok(up.at-down.at<700,`Ctrl held ${Math.round(up.at-down.at)} ms`);
-  await new Promise(resolve=>setTimeout(resolve,400));
-});
-
-// KDE Wayland: the paste clipboard is Klipper's, on the session bus.
-const WORDS='hello there';
-function klipperDesktop(state,options){const klipper=fakeKlipper(options),{desktop,keys}=kde(state);desktop.bus.call=klipper.call;return {desktop,keys,klipper,board:desktop.clipboard};}
-const sets=klipper=>klipper.calls.filter(([member])=>member==='setClipboardContents').map(([,text])=>text);
-
-test('KDE paste clipboard: Klipper\'s text saved, the words set and checked, the earlier text put back while the words are still there',async()=>{
-  const {klipper,board}=klipperDesktop({active:EDITOR});
-  const saved=await board.save();assert.equal(saved,'earlier copy');
-  await board.put(WORDS);assert.equal(klipper.contents,WORDS);
-  assert.equal(await board.holds(WORDS),true);assert.equal(await board.holds('other words'),false);
-  await board.restore(saved,WORDS,false);assert.equal(klipper.contents,'earlier copy');
-  // Another app copied before the restore: its copy stays.
-  await board.put(WORDS);klipper.contents='their copy';await board.restore(saved,WORDS,false);
-  assert.equal(klipper.contents,'their copy');assert.deepEqual(sets(klipper),[WORDS,'earlier copy',WORDS]);
-});
-
-test('KDE: an empty earlier clipboard is cleared again (Klipper ignores an empty set), only while Klipper still holds the words',async()=>{
-  const {klipper,board}=klipperDesktop({active:EDITOR});
-  klipper.contents='';const empty=await board.save();assert.equal(empty,'');
-  await board.put(WORDS);await board.restore(empty,WORDS,false);assert.equal(klipper.contents,'');
-  assert.deepEqual(klipper.calls.at(-1),['clearClipboardContents']);
-  await board.put(WORDS);klipper.contents='their copy';await board.restore(empty,WORDS,false);
-  assert.equal(klipper.contents,'their copy');assert.equal(klipper.calls.filter(([member])=>member==='clearClipboardContents').length,1);
-});
-
-test('KDE: after V the words stay on the clipboard for the settle time, so a slow target app still reads them',async()=>{
-  const {klipper,board}=klipperDesktop({active:EDITOR});
-  const saved=await board.save();await board.put(WORDS);
-  const start=performance.now();let restored=false;const restoring=board.restore(saved,WORDS,true).then(()=>{restored=true;});
-  await new Promise(resolve=>setTimeout(resolve,1500));
-  assert.equal(restored,false);assert.equal(klipper.contents,WORDS,'still the words 1.5 s after V');
-  await restoring;assert.ok(performance.now()-start>=2400);assert.equal(klipper.contents,'earlier copy');
-});
-
-test('KDE: Klipper missing or silent refuses with a clear message, within the limit',async()=>{
-  let {board}=klipperDesktop({active:EDITOR},{missing:true});
-  await assert.rejects(board.save(),/^Error: NutType cannot reach the KDE clipboard \(Klipper: The name org\.kde\.klipper was not provided.*\)\. Transcript saved; use Copy\.$/);
-  await assert.rejects(board.put(WORDS),/cannot reach the KDE clipboard/);
-  ({board}=klipperDesktop({active:EDITOR},{hang:true}));
-  let start=performance.now();await assert.rejects(board.save(),/\(Klipper: did not answer\)/);
+// KDE Wayland: Copy goes to Klipper, on the session bus.
+test('KDE Copy: the text set on Klipper; Klipper missing or silent refuses with a clear message, within the limit',async()=>{
+  let klipper=fakeKlipper();await klipperBoard({call:klipper.call}).copy('copied words');
+  assert.equal(klipper.contents,'copied words');assert.deepEqual(klipper.calls,[['setClipboardContents','copied words']]);
+  klipper=fakeKlipper({missing:true});
+  await assert.rejects(klipperBoard({call:klipper.call}).copy('x'),/^Error: NutType cannot copy to the KDE clipboard \(Klipper: The name org\.kde\.klipper was not provided.*\)\.$/);
+  klipper=fakeKlipper({hang:true});const start=performance.now();
+  await assert.rejects(klipperBoard({call:klipper.call}).copy('x'),/^Error: NutType cannot copy to the KDE clipboard \(Klipper: did not answer\)\.$/);
   assert.ok(performance.now()-start<2600,`${Math.round(performance.now()-start)} ms`);
-  start=performance.now();await assert.rejects(board.holds(WORDS,300),/did not answer/);assert.ok(performance.now()-start<800);
-});
-
-test('KDE: the words checked on Klipper before Ctrl and before V; gone or Klipper silent inside Ctrl: refused within 500 ms, Ctrl released',async()=>{
-  const state={active:EDITOR},W=WORDS;
-  const guard=board=>async(target,limit)=>{if(!await board.holds(W,limit))throw new Error('Clipboard changed before paste.');return false;};
-  // Gone before Ctrl: no key at all.
-  let {desktop,keys,klipper,board}=klipperDesktop(state);
-  await board.put(W);klipper.contents='their copy';
-  await assert.rejects(desktop.paste({window:EDITOR.id},guard(board)),/Clipboard changed/);assert.deepEqual(keys,[]);
-  // Replaced after Ctrl went down: no V, Ctrl released.
-  ({desktop,keys,klipper,board}=klipperDesktop(state));
-  const live=kde(state,(code,down)=>{if(code===29&&down===1)klipper.contents='their copy';});live.desktop.bus.call=klipper.call;
-  await live.desktop.clipboard.put(W);
-  await assert.rejects(live.desktop.paste({window:EDITOR.id},guard(live.desktop.clipboard)),/Clipboard changed/);assert.deepEqual(live.keys,[[29,1],[29,0]]);
-  // Klipper stops answering while Ctrl is down: the check gets what is left of 500 ms.
-  let gets=0;({desktop,keys,klipper,board}=klipperDesktop(state,{gate:member=>member==='getClipboardContents'&&++gets===2?new Promise(()=>{}):undefined}));
-  await board.put(W);const start=performance.now();
-  await assert.rejects(desktop.paste({window:EDITOR.id},guard(board)),/did not answer/);
-  assert.ok(performance.now()-start<900,`${Math.round(performance.now()-start)} ms`);assert.deepEqual(keys,[[29,1],[29,0]]);
-  // All in place: the words checked twice, then Ctrl+V.
-  ({desktop,keys,klipper,board}=klipperDesktop(state));await board.put(W);
-  await desktop.paste({window:EDITOR.id},guard(board));
-  assert.deepEqual(keys,[[29,1],[47,1],[47,0],[29,0]]);assert.equal(klipper.calls.filter(([member])=>member==='getClipboardContents').length,2);
-});
-
-test('Elsewhere (no KWin: GNOME, other Wayland desktops, X11) the desktop gives no clipboard: Electron\'s stays in use',()=>{
-  assert.equal(desktopWith({}).clipboard,undefined);
 });
 
 // Council round 10.
@@ -290,14 +475,15 @@ test('the portal closes the input session (permission revoked): the grant is for
   p.desktop.signals.emit('/session/2 Closed',{});assert.equal(p.desktop.remoteSession,'/session/3');
 });
 
-test('KDE: a key call that never answers fails within its limit; V and Ctrl are released',async()=>{
+test('Off KDE (no KWin): Ctrl+V through the portal; a key call that never answers fails within its limit; V and Ctrl are released',async()=>{
   for(const stuck of [[29,1],[47,1]]){
-    const {desktop,keys}=kde({active:EDITOR}),calls=[];
-    desktop.remote={NotifyKeyboardKeycode:(_s,_o,code,down)=>{calls.push([code,down]);return code===stuck[0]&&down===stuck[1]?new Promise(()=>{}):Promise.resolve();}};
+    const calls=[],desktop=desktopWith({remoteSession:'/session/1',remote:{NotifyKeyboardKeycode:(_s,_o,code,down)=>{calls.push([code,down]);return code===stuck[0]&&down===stuck[1]?new Promise(()=>{}):Promise.resolve();}}});
     let sent=false;const start=performance.now();
-    await assert.rejects(desktop.paste({window:EDITOR.id},()=>false,undefined,()=>{sent=true;}),/^Error: Desktop input: did not answer\. Transcript saved\.$/);
+    await assert.rejects(desktop.paste({window:'wayland-focus'},()=>false,undefined,()=>{sent=true;}),/^Error: Desktop input: did not answer\. Transcript saved\.$/);
     assert.ok(performance.now()-start<4500,`${Math.round(performance.now()-start)} ms`);
     assert.equal(sent,stuck[0]===47,'a V-down that timed out may still arrive: the restore waits');
     assert.deepEqual(calls,stuck[0]===29?[[29,1],[29,0]]:[[29,1],[47,1],[47,0],[29,0]]);
   }
+  const calls=[],desktop=desktopWith({remoteSession:'/session/1',remote:{NotifyKeyboardKeycode:async(_s,_o,code,down)=>{calls.push([code,down]);}}});
+  await desktop.paste({window:'wayland-focus'});assert.deepEqual(calls,[[29,1],[47,1],[47,0],[29,0]]);
 });

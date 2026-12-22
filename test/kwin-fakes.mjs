@@ -5,11 +5,12 @@ import vm from 'node:vm';
 import dbus from 'dbus-next';
 
 export const signal=()=>{const fns=[];return {connect:fn=>fns.push(fn),emit:(...args)=>fns.forEach(fn=>fn(...args))};};
-// A fake KWin window: setting frameGeometry fires frameGeometryChanged, as KWin does.
+// A fake KWin window: setting frameGeometry fires frameGeometryChanged, as KWin does. x11: an XWayland window, named as
+// KWin names it (KWin::X11Window); otherwise as a Wayland one.
 let ids=0;
-export function fakeWindow(pid,caption,width,height){
+export function fakeWindow(pid,caption,width,height,{x11=false}={}){
   const id=`{00000000-0000-4000-8000-${String(++ids).padStart(12,'0')}}`;
-  const w={pid,caption,internalId:{toString:()=>id},resourceClass:`class-${pid}`,keepAbove:false,skipTaskbar:false,skipPager:false,skipSwitcher:false,frameGeometryChanged:signal(),_g:{x:10,y:10,width,height}};
+  const w={pid,caption,internalId:{toString:()=>id},toString:()=>`KWin::${x11?'X11Window':'XdgToplevelWindow'}(0x5559)`,resourceClass:`class-${pid}`,keepAbove:false,skipTaskbar:false,skipPager:false,skipSwitcher:false,frameGeometryChanged:signal(),_g:{x:10,y:10,width,height}};
   Object.defineProperty(w,'frameGeometry',{get:()=>({...w._g}),set:g=>{w._g={...g};w.frameGeometryChanged.emit();}});
   w.resize=(width,height)=>{w._g={...w._g,width,height};w.frameGeometryChanged.emit();};
   return w;
@@ -36,7 +37,7 @@ export function queryBus({active,sender=()=>KWIN,owner=()=>KWIN,body,unload=asyn
     if(message.member==='run'){
       const kwin=fakeKwin([],{value:{x:0,y:0,width:1,height:1}});kwin.workspace.activeWindow=active();vm.runInNewContext(bus.scripts.get(7),kwin);
       for(const [to,path,iface,member,...args] of kwin.reports){assert.equal(to,bus.name);
-        const reply=new dbus.Message({type:dbus.MessageType.METHOD_CALL,serial:1,sender:sender(),path,interface:iface,member,signature:'sssss',body:body?body(args):args});
+        const reply=new dbus.Message({type:dbus.MessageType.METHOD_CALL,serial:1,sender:sender(),path,interface:iface,member,signature:'s'.repeat((body?body(args):args).length),body:body?body(args):args});
         setTimeout(()=>bus.handlers.forEach(fn=>fn(reply)),1);}
     }
     return {body:[true]};

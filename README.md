@@ -56,13 +56,15 @@ Limits you accept by turning it on:
 
 ### Linux integration
 
-NutType reads shortcuts straight from the keyboard (`/dev/input/event*`, read only) when your user may read those nodes. It keeps only the keys held now, never a record of typing. Shortcut changes then apply at once, and hold shortcuts such as Ctrl+Win work. To allow it, an administrator adds a udev rule, for example `/etc/udev/rules.d/70-nuttype-input.rules`:
+NutType reads shortcuts straight from the keyboard (`/dev/input/event*`, read only) when your user may read those nodes. It keeps only the keys held now, never a record of typing. Shortcut changes then apply at once, and hold shortcuts such as Ctrl+Win work. To allow it, an administrator adds a udev rule, for example `/etc/udev/rules.d/70-nuttype-input.rules`.
+
+**Warning:** this rule gives your user read and write access to every keyboard and every other device with keys: hotkey buttons, remotes, some mice. Any program you run can then read every key you press on those devices, and send key events to them as if you pressed the keys. NutType only reads.
 
 ```
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEY}=="1", TAG+="uaccess"
 ```
 
-Log out and in again. Any program you run can then read your keyboard, as with other push-to-talk dictation apps. Without access NutType uses the shortcut portal, which binds once at start and cannot hold modifiers only.
+Log out and in again. Without access NutType uses the shortcut portal, which binds once at start and cannot hold modifiers only.
 
 Linux shortcut portal requires valid installed application identity. Proposed per-user launcher setup:
 
@@ -72,9 +74,25 @@ node src/platform/install-linux.mjs
 
 Run only after approval to create `~/.local/share/applications/com.squarrel.nuttype.desktop`. Script preserves any existing file not managed by NutType. Remove managed launcher to undo. In packaged installs, set `NUTTYPE_EXECUTABLE` to installed binary before running setup.
 
-KDE Plasma 6 on Wayland: NutType loads a KWin script at start and unloads it at quit. The script keeps the controls bar (bottom center of the screen you work on) and the floating button above other windows. NutType asks KWin which window is active when dictation starts, and again just before it pastes. Dictation then types into the window it started in, as on Windows. If another window is active by then, or its title now matches an excluded app, or KWin does not answer, NutType does not paste and keeps the transcript. Allow desktop keyboard input once in Settings: the desktop portal keeps the grant until you revoke it, through a restore token NutType keeps in `linux-input.json` in its data folder (delete that file to ask again).
+KDE Plasma 6 on Wayland: NutType loads a KWin script at start and unloads it at quit. The script keeps the controls bar (bottom center of the screen you work on) and the floating button above other windows. NutType asks KWin which window is active when dictation starts, again just before it types, and again every 20 characters. Dictation then types into the window it started in, as on Windows. If another window is active by then, or its title now matches an excluded app, or KWin does not answer, NutType does not type (or stops, and says after how many characters) and keeps the transcript. Allow desktop keyboard input once in Settings: the desktop portal keeps the grant until you revoke it, through a restore token NutType keeps in `linux-input.json` in its data folder (delete that file to ask again).
 
-On KDE Plasma Wayland, NutType pastes through Klipper, the Plasma clipboard, because an app without keyboard focus cannot set the Wayland clipboard itself. It reads your clipboard text, puts the transcript there, checks that it is still there before it presses the keys, and then waits about 2.5 seconds so the target app can read it. After that it puts your earlier clipboard text back, unless you copied something else meanwhile. Copy in NutType also goes to Klipper. NutType saves text only: if you had copied an image or files, NutType puts back their text form or an older text item from Klipper, not the image or files. If your clipboard was empty before a paste, NutType puts back the newest text in Klipper's history (something you copied earlier; password managers keep their copies out of that history), and leaves the clipboard empty only when that history is empty. Klipper keeps the transcript in its clipboard history like any other copy. If Klipper is not running, NutType does not paste and keeps the transcript.
+On KDE Plasma Wayland, NutType types the transcript into the target window, one character at a time through the desktop portal. NutType no longer uses the clipboard to insert text: it neither reads nor changes the clipboard or Klipper history while it types. One risk remains: a key you press within about 0.1 ms of a typed character can combine with it, so a Ctrl you press then can turn a typed v into Ctrl+V, which pastes what you copied, or a typed c or x into Ctrl+C or Ctrl+X, which replaces it (below). About 500 characters take 0.4 seconds; characters outside your keyboard layout, such as Chinese, take about 1.6 seconds per 500. Limits:
+
+- No emoji or other characters beyond U+FFFF: NutType keeps the transcript and asks you to use Copy.
+- Apps that run under XWayland (X11 apps) take plain ASCII only; with any other character NutType keeps the transcript.
+- Line breaks and tabs become spaces, so typing never presses Enter or Tab.
+- Typing needs KDE Plasma 6.6.6 or later. Older KWin types wrong or missing characters without a word: "zeit" as "yeit" on a German layout, Latin letters lost while a Cyrillic layout is active, or the wrong case with Caps Lock on. On older Plasma NutType keeps the transcript and asks you to use Copy.
+- With KDE Sticky Keys on, NutType does not type: Sticky Keys can keep Ctrl active after you let go, which NutType cannot see. It keeps the transcript and asks you to use Copy. It never changes your Sticky Keys setting. NutType reads the setting from KDE's settings file (`kaccessrc`), so it can miss a change that KWin has not written there yet.
+- Typing needs the udev rule above. KDE adds the Ctrl, Alt, Shift or Super keys you hold to every key NutType sends, so a typed v while you hold Ctrl is Ctrl+V. NutType cannot release your keys for you (KWin ignores that). So it types only when it can read every keyboard, and every other device with a Ctrl, Alt, Shift or Super key (a foot pedal or macro pad), and see their keys. If one cannot be read, NutType keeps the transcript and asks you to use Copy.
+- Any key counts, not only Ctrl, Alt, Shift and Super, because any key can be set to act as one (Caps Lock as Ctrl, for example). NutType waits up to 2 seconds for every key to go up, and for a keyboard that was just connected or lost key events to stay quiet for 1 second; then it keeps the transcript and asks you to use Copy. A key pressed while it waits also stops it.
+- If you press a key while it types, even briefly, it stops at the next character and says: "Stopped: a key you pressed may have combined with the typed text after N characters." It never types the rest again.
+- That stop finds a combined key; it does not prevent one. A modifier you press within about 0.1 ms of a typed key can still combine with that one key. Measured on a test desktop: in 2 of 20 tests where Ctrl went down at a random time during typing, one character arrived as a shortcut (Ctrl+V, which pastes the clipboard). NutType sees only keyboards it can read. One case stays unseen: a key held since before a keyboard was connected or lost key events, while another key was pressed and released after it. Don't press keys while NutType types.
+- With Caps Lock on, NutType inverts the case of the letters it sends, so they arrive as written. It reads Caps Lock from the keyboard light; on a keyboard without one, letters arrive with their case swapped.
+- An input method that is active in the target app (IBus or fcitx) may change what arrives; this is untested.
+
+Copy in NutType goes to Klipper. If Klipper is not running, Copy says so.
+
+In a KDE Wayland session without that KWin integration (Plasma 5, or NutType started with `--ozone-platform=x11`), Paste is refused: it would go through the clipboard. Use Copy there.
 
 Other Wayland desktops do not expose the active window or text field through this integration. Enable keyboard input portal permission in Settings. Choose Paste latest in hub, focus writing field, then click Paste on floating bar. For native Undo rewrite, select unchanged rewritten text in original field, then click Undo on bar. Native paste remains unverified. Copy stays available when target cannot be verified.
 

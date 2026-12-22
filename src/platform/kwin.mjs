@@ -40,21 +40,22 @@ workspace.virtualScreenGeometryChanged.connect(all);
 }
 
 // One-shot query: the active window now, sent once to bus name `to` with `nonce`. NutType's dock and bar count as none.
+// Kind: 'x11' for an XWayland window (KWin names its class X11Window; KWin 6.8 has no property for it), else 'wayland'.
 export function queryScript(pid,to,nonce){
   return `${consts(pid)}
 ${own}
 const w=workspace.activeWindow,ok=!!w&&!mine(w);
-callDBus(${JSON.stringify(to)},${JSON.stringify(REPORT.path)},${JSON.stringify(REPORT.iface)},${JSON.stringify(REPORT.member)},${JSON.stringify(nonce)},ok?String(w.internalId):'',ok?String(w.pid):'',ok?String(w.resourceClass):'',ok?String(w.caption):'');
+callDBus(${JSON.stringify(to)},${JSON.stringify(REPORT.path)},${JSON.stringify(REPORT.iface)},${JSON.stringify(REPORT.member)},${JSON.stringify(nonce)},ok?String(w.internalId):'',ok?String(w.pid):'',ok?String(w.resourceClass):'',ok?String(w.caption):'',ok?(/X11Window/.test(String(w))?'x11':'wayland'):'');
 `;
 }
 
-// One answer, checked: five strings, an id KWin gives (a UUID in braces) or none, bounded text. Bad: none.
-const ID=/^\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$/i,NONE={id:'',pid:0,app:'',title:''};
+// One answer, checked: six strings, an id KWin gives (a UUID in braces) or none, bounded text, a known kind. Bad: none.
+const ID=/^\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$/i,NONE={id:'',pid:0,app:'',title:'',x11:false};
 export function activeReport(msg){
-  if(msg.member!==REPORT.member||msg.signature!=='sssss')return NONE;
-  const [,id,pid,app,title]=msg.body;
-  if(!(id===''&&pid===''||ID.test(id)&&/^\d{1,10}$/.test(pid))||app.length>256||title.length>4096)return NONE;
-  return {id,pid:Number(pid)||0,app,title};
+  if(msg.member!==REPORT.member||msg.signature!=='ssssss')return NONE;
+  const [,id,pid,app,title,kind]=msg.body;
+  if(!(id===''&&pid===''&&kind===''||ID.test(id)&&/^\d{1,10}$/.test(pid)&&(kind==='x11'||kind==='wayland'))||app.length>256||title.length>4096)return NONE;
+  return {id,pid:Number(pid)||0,app,title,x11:kind==='x11'};
 }
 
 // One KWin script per NutType process. set(on) calls run in order; file is the script's path (NutType's data folder).
@@ -90,7 +91,7 @@ export function kwinDock({file,pid=process.pid,bus,callLimit=5000}){
   }
   async function unload(){loaded=false;try{await drop();}finally{fs.rmSync(file,{force:true});}}
   const set=on=>{const run=chain.then(()=>on===loaded?undefined:on?load():unload());chain=run.catch(()=>{});return run;};
-  // The active window now, asked of KWin each time, never cached: {id,pid,app,title}, id '' when none. Rejects when KWin
+  // The active window now, asked of KWin each time, never cached: {id,pid,app,title,x11}, id '' when none. Rejects when KWin
   // cannot answer within limit ms; callers then refuse to paste. The answer returns the moment it arrives. Cleanup waits
   // for a later event-loop turn, so nothing runs between the answer and the key it guards; file removal and unload run
   // apart (each call bounded by callLimit), and neither failure stops the other or goes unhandled.

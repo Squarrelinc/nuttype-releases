@@ -114,3 +114,87 @@ test('keys still queued at a rebind fire nothing: the shortcut just saved needs 
     monitor.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+// Typing's view (keyState): a fake keyboard node, quiet ms before a new or lossy keyboard counts as known.
+function typingKeys(quiet = 0, emit = () => {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nuttype-keys-')), sys = path.join(root, 'sys'), dev = path.join(root, 'dev');
+  fs.mkdirSync(dev);
+  const node = (name, readable = true, codes = [1, 29, 30, 44, 57]) => { fs.mkdirSync(path.join(sys, name, 'device/capabilities'), { recursive: true }); fs.writeFileSync(path.join(sys, name, 'device/capabilities/key'), mask(codes)); if (readable) fs.writeFileSync(path.join(dev, name), ''); };
+  node('event3');
+  const monitor = new KeyMonitor(emit, { dev, sys, quiet });
+  const queue = (events, name = 'event3') => fs.appendFileSync(path.join(dev, name), Buffer.concat(events.map(([type, code, value]) => event(type, code, value))));
+  return { monitor, queue, node, done: () => { monitor.close(); fs.rmSync(root, { recursive: true, force: true }); } };
+}
+
+test('keyState(): any key held or pressed counts (a key may be remapped to a modifier, Caps Lock as Ctrl); presses counted from the queue; auto-repeat is held, no press; buttons are not keys', () => {
+  const { monitor, queue, done } = typingKeys();
+  try {
+    assert.equal(monitor.start({}), true); clearInterval(monitor.timer);
+    assert.deepEqual(monitor.keyState(), { held: false, presses: 0 });
+    queue([[1, 58, 1]]); assert.deepEqual(monitor.keyState(), { held: true, presses: 1 }, 'Caps Lock (Ctrl under ctrl:nocaps) held');
+    queue([[1, 58, 0]]); assert.deepEqual(monitor.keyState(), { held: false, presses: 1 });
+    queue([[1, 30, 1], [1, 30, 0], [1, CTRL, 1], [1, CTRL, 0], [1, 127, 1], [1, 127, 0]]); assert.deepEqual(monitor.keyState(), { held: false, presses: 4 }, 'pressed and released between reads: A, Ctrl, Menu');
+    queue([[1, 100, 2], [1, 100, 2]]); assert.deepEqual(monitor.keyState(), { held: true, presses: 4 }, 'a repeat shows a key held whose press was never read');
+    queue([[1, 100, 0]]); assert.deepEqual(monitor.keyState(), { held: false, presses: 4 });
+    queue([[1, 0x110, 1]]); assert.deepEqual(monitor.keyState(), { held: false, presses: 4 }, 'BTN_LEFT is no key');
+  } finally { done(); }
+});
+
+test('keyState(): a keyboard just opened or one that lost events (SYN_DROPPED) is unknown, so held, until quiet; an unreadable keyboard makes it all unknown', async () => {
+  const { monitor, queue, node, done } = typingKeys(80);
+  try {
+    assert.equal(monitor.start({}), true); clearInterval(monitor.timer);
+    assert.equal(monitor.keyState().held, true, 'just opened: Ctrl may be down without an event');
+    await new Promise(resolve => setTimeout(resolve, 100)); assert.equal(monitor.keyState().held, false, 'quiet since opening');
+    // Ctrl down, then events lost: Ctrl may still be down.
+    queue([[1, CTRL, 1]]); assert.equal(monitor.keyState().held, true);
+    queue([[0, 3, 0]]); assert.deepEqual(monitor.keyState(), { held: true, presses: 2 }, 'SYN_DROPPED: unknown, counted');
+    await new Promise(resolve => setTimeout(resolve, 50)); queue([[1, 30, 1], [1, 30, 0]]);
+    await new Promise(resolve => setTimeout(resolve, 50)); assert.equal(monitor.keyState().held, true, 'events restart the quiet time');
+    await new Promise(resolve => setTimeout(resolve, 100)); assert.equal(monitor.keyState().held, false);
+    // A keyboard connected later (Bluetooth reconnect): unknown until quiet.
+    node('event5'); monitor.scan(); assert.equal(monitor.keyState().held, true);
+    await new Promise(resolve => setTimeout(resolve, 100)); assert.equal(monitor.keyState().held, false);
+    // A keyboard NutType may not read: its keys would go unseen, so nothing is known.
+    node('event9', false); monitor.scan(); assert.equal(monitor.keyState(), undefined);
+    assert.equal(monitor.devices.size, 2, 'the readable ones stay open');
+  } finally { done(); }
+});
+
+test('keyState() scans first: a keyboard connected since the last read is unknown (held), or unreadable, with no rescan in between', async () => {
+  const { monitor, node, done } = typingKeys(80);
+  try {
+    assert.equal(monitor.start({}), true); clearInterval(monitor.timer);
+    await new Promise(resolve => setTimeout(resolve, 100)); assert.equal(monitor.keyState().held, false);
+    node('event5'); assert.equal(monitor.keyState().held, true, 'opened by the read itself: Ctrl may be down on it');
+    await new Promise(resolve => setTimeout(resolve, 100)); assert.equal(monitor.keyState().held, false);
+    node('event6', false); assert.equal(monitor.keyState(), undefined, 'unreadable, seen by the read itself');
+  } finally { done(); }
+});
+
+test('a device with only modifier keys (pedal, macro pad) is watched for typing, never for shortcuts; unreadable, it makes typing unknown; other non-keyboards are ignored', () => {
+  const fired = [], PEDAL = [29, 42, 56, 125];
+  const { monitor, queue, node, done } = typingKeys(0, (name, action) => fired.push(`${name} ${action}`));
+  try {
+    node('event4', true, PEDAL); node('event8', false, [113, 114, 115]); // readable pedal; an unreadable volume-key device
+    assert.equal(monitor.start({ dictate: 'Control+Super' }), true); clearInterval(monitor.timer);
+    assert.deepEqual([...monitor.devices.keys()].sort(), ['event3', 'event4']);
+    assert.deepEqual(monitor.keyState(), { held: false, presses: 0 }, 'the volume-key device is no keyboard and has no modifier: ignored');
+    queue([[1, CTRL, 1]], 'event4'); assert.deepEqual(monitor.keyState(), { held: true, presses: 1 }, 'the pedal\'s Ctrl');
+    queue([[1, SUPER, 1]]); monitor.poll(); assert.deepEqual(fired, [], 'pedal Ctrl + keyboard Super starts no shortcut');
+    queue([[1, CTRL, 1]]); monitor.poll(); assert.deepEqual(fired, ['pressed dictate'], 'the keyboard\'s own Ctrl does');
+    node('event9', false, PEDAL); assert.equal(monitor.keyState(), undefined, 'an unreadable pedal: its Ctrl would go unseen');
+  } finally { done(); }
+});
+
+test('keyState(true) reads capabilities again: a device remapped in place (EVIOCSKEYCODE, udev hwdb) to gain a modifier key is opened; the quick read before each key does not', () => {
+  const { monitor, node, done } = typingKeys();
+  try {
+    node('event7', true, [113, 114, 115]); // volume keys only: not watched
+    assert.equal(monitor.start({}), true); clearInterval(monitor.timer);
+    assert.deepEqual([...monitor.devices.keys()], ['event3']);
+    node('event7', true, [113, 114, 115, 29]); // same node, now with Ctrl
+    monitor.keyState(); assert.deepEqual([...monitor.devices.keys()], ['event3'], 'quick: remembered as nothing to watch');
+    monitor.keyState(true); assert.deepEqual([...monitor.devices.keys()].sort(), ['event3', 'event7'], 'full: read again, opened');
+  } finally { done(); }
+});

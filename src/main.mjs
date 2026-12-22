@@ -177,16 +177,17 @@ async function targetContext({selection=false}={}){
   return context;
 }
 
-// One clipboard transaction at a time, through its restore: a cancelled paste still waiting on a check and then restoring
-// the clipboard never meets a newer paste's or a Copy's write. work(keep): keep(promise) holds the turn until promise
-// settles, after work itself has returned (a paste's restore runs on while the user dictates again).
+// One input or clipboard transaction at a time, through its restore: a cancelled paste still waiting on a check and then
+// restoring the clipboard never meets a newer paste's or a Copy's write, and cancelled typing (KDE) finishes its last key
+// before newer typing starts. work(keep): keep(promise) holds the turn until promise settles, after work itself has
+// returned (a paste's restore runs on while the user dictates again).
 let clipboardChain=Promise.resolve(),clipboardPending=0,clipboardQuit,pendingRestore,ownKlipper;
 function clipboardTurn(work){let tail;clipboardPending++;const run=clipboardChain.then(()=>work(promise=>{tail=promise;}));clipboardChain=run.then(()=>tail,()=>tail).catch(()=>{}).finally(()=>{clipboardPending--;});return run;}
 // Rejects once signal aborts: Cancel never waits on a stalled clipboard check.
 function cancelled(signal){return new Promise((_,reject)=>{const stop=()=>reject(new Error('Cancelled.'));if(signal?.aborted)stop();else signal?.addEventListener('abort',stop,{once:true});});}
 // A clipboard cleanup failure is shown whoever owns the status now; when nothing does, on the controls bar too.
 function clipboardTrouble(message){send('nuttype:error',message);if(status.phase==='idle'){setStatus('idle',message);showOverlay();}}
-// The paste clipboard: Electron's, except on KDE Wayland, where the desktop gives Klipper's (desktop.clipboard).
+// The paste clipboard: Electron's. KDE Wayland types instead (desktop.types), so it has none.
 const electronClipboard={
   save:async()=>Promise.all((await clipboard.read()).map(async item=>new ClipboardItem(Object.fromEntries(await Promise.all(item.types.map(async type=>[type,await item.getType(type)])))))),
   put:text=>clipboard.writeText(text),
@@ -194,18 +195,33 @@ const electronClipboard={
   async restore(saved,text,pasted,skip){if(pasted)await new Promise(resolve=>setTimeout(resolve,250));if(skip?.aborted||await clipboard.readText()!==text)return;if(saved.length)await clipboard.write(saved);else clipboard.clear();},
 };
 
+const kdeWayland=()=>(process.env.XDG_SESSION_TYPE==='wayland'||!!process.env.WAYLAND_DISPLAY)&&/(^|:)KDE(:|$)/.test(process.env.XDG_CURRENT_DESKTOP??'');
+
 // signal: the owner's abort; Cancel stops the paste before any key goes out (checked after the clipboard write and, on
 // Linux, after each KWin check). onPasted runs the moment the keys went out: from then on the paste stands. Returns then;
 // the restore runs on in the clipboard turn (Copy skips it) and reports its own failure, which never undoes the paste.
-async function insertText(text,context,signal,onPasted){
+// KDE Wayland types instead (desktop.type): no clipboard, and onPasted runs once every character went out.
+// keys: the keyboard as read before the caller's first wait (KDE), so a key pressed during any wait up to the first typed
+// key (the target lookup, a Copy holding the turn) refuses: Tab or Ctrl+A there moves the field or the selection.
+// null: a keyboard could not be read then, which refuses too, even if it can be read later.
+const keysNow=()=>desktop?.types?desktop.keyState(true)??null:undefined;
+async function insertText(text,context,signal,onPasted,keys=keysNow()){
   if(signal?.aborted)throw new Error('Cancelled.');
   if(!desktop)throw new Error('Native input unavailable. Transcript saved; use Copy.');
   if(!context?.window || context.window==='0' || isSensitive(context,store.state.settings))throw new Error('Target is unavailable or sensitive. Transcript saved; use Copy.');
   if(context.nativeContext===false&&process.platform==='linux')throw new Error('Wayland cannot verify focused field. Use explicit Paste from bar or Copy.');
+  // A KDE Wayland session without NutType's KWin integration (X11 backend forced, Plasma 5): never the clipboard paste,
+  // which raced other copies (Klipper), so refused. Asked of the session, not of Electron's backend.
+  if(process.platform==='linux'&&!desktop.types&&kdeWayland())throw new Error("On KDE Wayland NutType types through KWin, and NutType's KWin link is off in this run (X11 backend or Plasma 5). Transcript saved; use Copy.");
   desktop.inputReady?.();
   return clipboardTurn(async keep=>{
     if(signal?.aborted)throw new Error('Cancelled.');
-    const board=desktop.clipboard??electronClipboard;
+    if(desktop.types){
+      desktop.inputReady(); // again: the grant may have been revoked while this paste waited for its turn
+      await desktop.type(text,context,target=>!!target&&isSensitive(target,store.state.settings),signal,keys);
+      onPasted?.();return;
+    }
+    const board=electronClipboard;
     const saved=await board.save();
     if(signal?.aborted)throw new Error('Cancelled.'); // nothing offered yet
     // Before the keys (and on Linux at each check, the last right before V): the clipboard still holds these words.
@@ -556,10 +572,10 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
       const error=collision(store.state,word);if(error)throw new Error(error);store.add('dictionary',{word,alias});broadcast();return true;
     }
     // Copy wins over a paste's pending restore, but waits out its settle: a slow target app still reads the pasted words.
-    // KDE Wayland (KWin live): Klipper, with or without the desktop portal, never Electron's clipboard (no focus, no paste).
+    // KDE Wayland (KWin live): Klipper, on its own bus, with or without the desktop portal, never Electron's clipboard.
     case 'copy':{
       const text=boundedString(input.text,'Text',400000);if(!text)throw new Error('Nothing to copy.');
-      const board=desktop?.clipboard??(kwin?(ownKlipper??=(await import('./platform/linux.mjs')).sessionKlipper()):undefined),pending=pendingRestore;
+      const board=kwin?(ownKlipper??=(await import('./platform/linux.mjs')).sessionKlipper()):undefined,pending=pendingRestore;
       pendingRestore=undefined;pending?.skip.abort();
       await clipboardTurn(async()=>{
         try{await (board?board.copy(text):clipboard.writeText(text));}
@@ -574,7 +590,7 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
     }
     case 'paste-last':{if(!lastDictation)throw new Error('No recent dictation.');if(meeting)throw new Error('Finish active recording or processing first.');
       const {text}=lastDictation;
-      await ownedPaste('Pasting…',async signal=>{const context=await targetContext();if(process.platform==='linux')context.nativeContext=true;return await insertText(text,context,signal)||'Pasted.';});return true;}
+      await ownedPaste('Pasting…',async signal=>{const keys=keysNow(),context=await targetContext();if(process.platform==='linux')context.nativeContext=true;return await insertText(text,context,signal,undefined,keys)||'Pasted.';});return true;}
     case 'transform':return transformSelected(input.id,input.text);
     case 'undo-transform':{
       if(!lastTransform)throw new Error('No rewrite to undo.');
@@ -586,10 +602,10 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
         result={destination:'draft',text:text.slice(0,-previous.text.length)+previous.original};
       }else{
         await ownedPaste('Restoring original words…',async signal=>{
-          const context=await targetContext({selection:true});
+          const keys=keysNow(),context=await targetContext({selection:true});
           if(process.platform==='linux')context.nativeContext=true;
           else if(context.window!==previous.context.window||context.field!==previous.context.field||context.selection!==previous.text)throw new Error('Select unchanged rewritten text in its original field before undoing.');
-          return await insertText(previous.original,context,signal,()=>{if(lastTransform===previous)lastTransform=undefined;})||'Original words restored.';
+          return await insertText(previous.original,context,signal,()=>{if(lastTransform===previous)lastTransform=undefined;},keys)||'Original words restored.';
         });
         broadcast();return {destination:'external'};
       }
@@ -708,7 +724,7 @@ function createWindows(){
   // where a KWin script places it and the controls bar (src/platform/kwin.mjs), loaded now. Plasma 5 lacks the KWin 6
   // script API: no dock there either.
   const wayland=process.platform==='linux'&&!['x11','headless'].includes(app.commandLine.getSwitchValue('ozone-platform'))&&(process.env.XDG_SESSION_TYPE==='wayland'||!!process.env.WAYLAND_DISPLAY);
-  if(wayland&&/(^|:)KDE(:|$)/.test(process.env.XDG_CURRENT_DESKTOP??'')&&Number(process.env.KDE_SESSION_VERSION)>=6){kwin=kwinDock({file:path.join(dataRoot(),'kwin-dock.js')});kwin.set(true).catch(error=>send('nuttype:error',`KWin scripting unavailable: ${error.message}`));}
+  if(wayland&&kdeWayland()&&Number(process.env.KDE_SESSION_VERSION)>=6){kwin=kwinDock({file:path.join(dataRoot(),'kwin-dock.js')});kwin.set(true).catch(error=>send('nuttype:error',`KWin scripting unavailable: ${error.message}`));}
   // Never focusable: the app the user types in keeps focus, so dictation pastes there. The KWin script matches this title.
   if(!wayland||kwin)floating=new BrowserWindow({title:DOCK_TITLE,width:6,height:48,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,hasShadow:false,webPreferences});
   for(const win of [hub,overlay,floating].filter(Boolean)){
@@ -791,10 +807,10 @@ else{
   }).catch(error=>{dialog.showErrorBox('NutType cannot start',error.message);app.quit();});
 }
 app.on('before-quit',event=>{if(clipboardQuit==='waiting'){event.preventDefault();return;}if(meeting||status.phase!=='idle'){event.preventDefault();app.isQuitting=false;showHub(meeting?'meetings':undefined);send('nuttype:error','Stop recording or cancel current action before quitting. Your words stay recoverable.');return;}
-  // A paste's settle and restore finish first, so the earlier clipboard comes back. Every step has its own limit (key
-  // calls 2 s each, the 2.5 s settle, Klipper 2 s a call; Cancel ends the checks), so the turn ends by itself: a key that
-  // answers late, its releases, the settle and the restore fit well inside the 10 s ceiling. Meanwhile further quits wait
-  // too and nothing new starts (quitting()); then only this final quit goes through.
+  // A paste's settle and restore finish first, so the earlier clipboard comes back, and cancelled typing (KDE) sends its
+  // last key release. Every step has its own limit (key calls 2 s each, the 250 ms settle, Klipper 2 s a call; Cancel
+  // ends the checks), so the turn ends by itself well inside the 10 s ceiling. Meanwhile further quits wait too and
+  // nothing new starts (quitting()); then only this final quit goes through.
   if(clipboardPending&&!clipboardQuit){event.preventDefault();clipboardQuit='waiting';let timer;Promise.race([clipboardChain,new Promise(resolve=>{timer=setTimeout(resolve,10000);})]).then(()=>{clearTimeout(timer);clipboardQuit='done';app.quit();});return;}
   if(sconnect?.holdQuit(event,app))return;
   // The dock's KWin script unloads before NutType exits; KWin is given 2 s at most, once.

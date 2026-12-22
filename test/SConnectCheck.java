@@ -458,11 +458,12 @@ public final class SConnectCheck {
     check(get(w).status == 200, "queue moves after cancelled stall");
     cut.countDown();
     // A probe of B that times out after B's session exists: the old pin stays, and the next request goes to A on a new session.
-    // The probe has the short call deadline, not the dictation one: the shared worker is never held long.
+    // The probe has the short call deadline (CALL_MS 1.5 s), not the dictation one (SESSION_MS 60 s): the shared worker is never held long.
+    // 10 s sits far below 60 s; slow shared runners overran a tighter 3.5 s.
     ctl("{\"envs\":[\"env-a\",\"env-b\"],\"app\":\"stall\"}"); // A stays listed: a failed switch keeps it
     bBefore = app("env-b"); aBefore = app("env-a");
     CloudFlow.SESSION_MS = 60_000; t0 = System.currentTimeMillis();
-    check(error(() -> w.run((s, stop) -> s.pin("env-b", stop), null)).contains("timed out") && System.currentTimeMillis() - t0 < 3500 && "Host A".equals(w.status().label), "probe timeout (call deadline) keeps host A");
+    check(error(() -> w.run((s, stop) -> s.pin("env-b", stop), null)).contains("timed out") && System.currentTimeMillis() - t0 < 10_000 && "Host A".equals(w.status().label), "probe timeout (call deadline) keeps host A");
     CloudFlow.SESSION_MS = 1500;
     ctl("{\"envs\":[\"env-a\"],\"app\":\"ok\"}");
     check(get(w).status == 200 && app("env-a") == aBefore + 1 && app("env-b") == bBefore + 1, "next request goes to A");
