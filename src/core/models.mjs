@@ -9,11 +9,11 @@ import { pipeline } from 'node:stream/promises';
 import { Readable, Writable } from 'node:stream';
 import { createRequire } from 'node:module';
 import { identity, unlinked, LINKED } from './model-identity.mjs';
+import { allowedUrl, fetchCatalog, REDIRECTS, succeed } from './speech-source.mjs';
 
 const catalogFile = createRequire(import.meta.url)('./speech-catalog.json');
 
 const FOLDER = 'speech-models';
-const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const T3_MODELS = path.join(os.homedir(), '.t3/userdata/speech/models');
 const win = process.platform === 'win32';
 // Real path when the file exists (a link or other alias resolves to its target), else the resolved path.
@@ -21,14 +21,7 @@ const real = file => { try { return fs.realpathSync.native(file); } catch { retu
 const samePlace = (a, b) => win ? a.toLowerCase() === b.toLowerCase() : a === b;
 const same = (a, b) => !!a && !!b && (win ? real(a).toLowerCase() === real(b).toLowerCase() : real(a) === real(b));
 
-// Every hop is checked before it is requested: HTTPS, no credentials, default port, Hugging Face hosts only.
-export function allowedUrl(value) {
-  const url = new URL(value), host = url.hostname.toLowerCase();
-  if (url.protocol !== 'https:' || url.username || url.password || url.port || !(host === 'huggingface.co' || host.endsWith('.huggingface.co') || host.endsWith('.hf.co'))) throw new Error('Model download left Hugging Face. Stopped.');
-  return url.href;
-}
-
-export { unlinked };
+export { allowedUrl, unlinked };
 
 // A catalog update can pin new bytes under the same file name. Files an earlier NutType installed stay valid.
 const releases = model => [model, ...(model.previous ?? [])];
@@ -38,7 +31,32 @@ export class ModelStore {
   // onChecking: called when a full hash starts (status). onOpen and open: test hooks.
   constructor({ dataRoot, catalog = catalogFile, fetcher = fetch, t3Dir = T3_MODELS, onChecking, onOpen, open = fs.promises.open }) {
     this.dataRoot = dataRoot; this.data = catalog; this.fetcher = fetcher; this.t3Dir = t3Dir; this.onChecking = onChecking; this.onOpen = onOpen; this.open = open;
-    this.verified = new Map(); this.downloading = null; this.removing = false;
+    this.verified = new Map(); this.downloading = null; this.copying = new Set(); this.removing = false;
+    // A list refreshed by this same build is used as saved. After an app update the new build's own list takes over.
+    this.build = createHash('sha256').update(JSON.stringify(catalog)).digest('hex'); this.listFile = path.join(dataRoot, 'speech-catalog.json');
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.listFile, 'utf8'));
+      if (Array.isArray(saved.catalog.models) && saved.catalog.roles) {
+        this.data = saved.catalog;
+        // Saved at once: later changes on this computer build on the merged list, never on the older one.
+        if (saved.build !== this.build) { this.data = succeed(saved.catalog, catalog, this.#here()); try { this.#save(this.data); } catch { /* merged again at next start */ } }
+      }
+    } catch { this.data = catalog; }
+  }
+  #save(catalog) { const temp = `${this.listFile}.tmp`; fs.writeFileSync(temp, JSON.stringify({ build: this.build, catalog }), { mode: 0o600 }); fs.renameSync(temp, this.listFile); }
+  // Models with a file on this computer, or one on its way.
+  #here() { return new Set([...this.installed(), ...this.damaged(), ...this.copying, this.downloading]); }
+
+  // The newest list from Handy's index. On any failure the current list stays.
+  async refresh() {
+    if (this.refreshing) throw new Error('The model list is already refreshing.');
+    this.refreshing = true;
+    try {
+      const { catalog, waiting } = await fetchCatalog(this.data, this.fetcher), before = new Set(this.models.map(model => model.id));
+      const next = succeed(this.data, catalog, this.#here());
+      this.#save(next); this.data = next;
+      return { added: next.models.filter(model => !before.has(model.id)).map(model => model.name), waiting };
+    } finally { this.refreshing = false; }
   }
   get models() { return this.data.models; }
   entry(id) { const entry = this.models.find(model => model.id === id); if (!entry) throw new Error('Unknown model.'); return entry; }
@@ -155,15 +173,18 @@ export class ModelStore {
     const entry = this.entry(id);
     if (typeof input !== 'string' || !input.trim()) throw new Error('Paste a model file or folder path.');
     if (fs.existsSync(this.pathOf(id))) throw new Error('This model is already installed.');
-    const file = findFile(path.resolve(input.trim()), entry);
-    const before = fs.lstatSync(file);
-    this.onOpen?.(file); // test hook: between the check and the open
-    const handle = await fs.promises.open(file, 'r');
+    if (this.copying.has(id)) throw new Error('This model is already being copied.');
+    this.copying.add(id); // before anything waits: a refresh meanwhile keeps this entry
+    let handle;
     try {
+      const file = findFile(path.resolve(input.trim()), entry);
+      const before = fs.lstatSync(file);
+      this.onOpen?.(file); // test hook: between the check and the open
+      handle = await fs.promises.open(file, 'r');
       const opened = await handle.stat();
       if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== entry.size) throw new Error('Model file changed while it was being read.');
       return await this.#install(entry, handle.createReadStream({ autoClose: false }), { signal });
-    } finally { await handle.close().catch(() => {}); }
+    } finally { this.copying.delete(id); await handle?.close().catch(() => {}); }
   }
 
   // Before the worker opens a managed file: hash it fully the first time in each run, again when size, mtime or inode

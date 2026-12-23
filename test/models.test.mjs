@@ -9,7 +9,8 @@ import { createRequire } from 'node:module';
 import * as handy from '@handy-computer/models';
 import { ModelStore, allowedUrl, unlinked } from '../src/core/models.mjs';
 import { Speech } from '../src/core/speech.mjs';
-import { generate, readLicense, replaced } from '../ops/speech-catalog.mjs';
+import { replaced } from '../ops/speech-catalog.mjs';
+import { generate, readLicense, SOURCE_URL } from '../src/core/speech-source.mjs';
 import { checkIdentity, loadChecked, identity } from '../src/core/model-identity.mjs';
 
 const BYTES = Buffer.from('nuttype test model '.repeat(4000));
@@ -515,4 +516,47 @@ test('catalog update re-pins a file under the same name: the installed older fil
   assert.ok(await updated.verify(file));
   const bad = Buffer.from(BYTES); bad[10] ^= 1; replace(file, bad);
   await assert.rejects(updated.verify(file), /changed on disk/);
+});
+
+test('refresh: new models with a readable licence join, installed ones stay, a failure changes nothing', async t => {
+  const row = (id, bytes, extra = {}) => ({ id, name: id, description: '', repository: `handy-computer/${id}-gguf`, revision: 'b'.repeat(40), family: 'whisper', languages: ['en'], capabilities: {}, role: 'asr', quant: 'Q8_0', files: { Q8_0: { filename: `${id}.gguf`, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') } }, ...extra });
+  const entry = (id, extra = {}) => ({ ...ENTRY, id: `handy-computer/${id}-gguf`, name: id, filename: `${id}.gguf`, revision: 'b'.repeat(40), ...extra });
+  const built = { engineVersion: '0.6.0', roles: {}, models: [entry('gone'), entry('gone-unused'), entry('moved'), entry('repinned', { revision: 'a'.repeat(40) })] };
+  const next = Buffer.from('new release');
+  const source = { schema: 2, transcribeCpp: '0.6.0', results: {}, methodology: handy.catalog.methodology, models: [row('moved', BYTES, { files: { Q8_0: { ...row('x', BYTES).files.Q8_0, filename: 'moved-2.gguf' } } }), row('repinned', next),
+    row('fresh', next), row('paid', next), row('lost', next), row('thief', next, { files: { Q8_0: { ...row('x', next).files.Q8_0, filename: 'gone.gguf' } } }), row('moonshine-new', next, { family: 'moonshine' }), row('future', next, { minEngine: '9.0.0' })] };
+  const cards = { fresh: { license: 'mit' }, repinned: { license: 'mit' }, paid: { license: 'cc-by-nc-4.0' }, thief: { license: 'mit' } };
+  let online = true; const asked = [];
+  const web = async url => {
+    asked.push(url); if (!online) throw new TypeError('fetch failed');
+    if (url === SOURCE_URL) return Response.json(source);
+    if (!url.startsWith('https://huggingface.co/api/')) return ok();
+    const own = url.match(/handy-computer\/(.+)-gguf\/revision/)?.[1];
+    if (own) return Response.json({ cardData: { base_model: `maker/${own}` } });
+    const card = cards[url.split('/maker/')[1]]; return card ? Response.json({ cardData: card }) : new Response(null, { status: 404 });
+  };
+  const root = temp(t), open = catalog => new ModelStore({ dataRoot: root, catalog, fetcher: web, t3Dir: path.join(root, 'none') }), names = s => s.models.map(model => model.name).sort();
+  const s = open(built), kept = {};
+  for (const id of ['gone', 'moved', 'repinned']) kept[id] = await s.download(`handy-computer/${id}-gguf`);
+  online = false; const before = s.data;
+  await assert.rejects(s.refresh(), /fetch failed/); assert.equal(s.data, before); assert.equal(fs.existsSync(s.listFile), false);
+  online = true;
+  assert.deepEqual(await s.refresh(), { added: ['fresh'], waiting: 1 });
+  assert.equal(asked.some(url => url.includes('moonshine')), false);
+  // Same after a restart, and after an app update whose own list is older.
+  for (const now of [s, open(built), open({ ...built, models: built.models.slice(3) })]) {
+    if (now.build === s.build) assert.deepEqual(names(now), ['fresh', 'gone', 'moved', 'repinned']); else assert.deepEqual(names(now), ['gone', 'moved', 'repinned']);
+    assert.equal(now.damaged().size, 0); for (const file of Object.values(kept)) assert.ok(await now.verify(file));
+  }
+  // The app update's list is saved too: a file installed from it is not taken for an older model of the same name.
+  const later = open({ ...built, roles: { v: 3 }, models: [entry('heir', { filename: 'gone-unused.gguf' })] }), heir = await later.download('handy-computer/heir-gguf');
+  assert.ok(await open({ ...built, roles: { v: 3 }, models: later.models.filter(model => model.name === 'heir') }).verify(heir)); assert.ok(names(open({ ...built, roles: { v: 4 }, models: [entry('gone-unused')] })).includes('heir'));
+  // A model being copied is kept too; an empty or malformed index is refused before anything else is asked.
+  const copying = new ModelStore({ dataRoot: temp(t), catalog: built, fetcher: web, open: async (...args) => { await copying.refresh(); return fs.promises.open(...args); } });
+  const own = path.join(temp(t), 'mine.gguf'); fs.writeFileSync(own, BYTES);
+  assert.ok(await copying.verify(await copying.useExisting('handy-computer/gone-unused-gguf', own)));
+  const list = s.data;
+  for (const [models, message] of [[[], /empty/], [[row('bad', next, { repository: 'a/../b' })], /Invalid speech catalog/]]) { source.models = models; asked.length = 0; await assert.rejects(s.refresh(), message); assert.deepEqual(asked, [SOURCE_URL]); assert.equal(s.data, list); }
+  await assert.rejects(readLicense(row('x', next), async () => new Response(null, { status: 307, headers: { location: 'https://example.test/x' } })), /left Hugging Face/);
+  fs.writeFileSync(s.listFile, '{"half'); assert.deepEqual(open(built).data, built);
 });

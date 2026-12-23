@@ -9,6 +9,7 @@ import { overlapping, holdRefused } from './renderer/shortcut.mjs';
 import { validatePriority, priorityOf, legacyMicrophone } from './core/microphones.mjs';
 import { Speech, discoverModels } from './core/speech.mjs';
 import { ModelStore } from './core/models.mjs';
+import { SOURCE_URL } from './core/speech-source.mjs';
 import { validateAudio, wav, readSavedWav } from './core/audio.mjs';
 import { processText } from './core/pipeline.mjs';
 import { collision, insights, isSensitive, saveNoteVersion, wordCount, spellingCorrection } from './core/text.mjs';
@@ -546,6 +547,7 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
     case 'floating-button':if(typeof input.on!=='boolean')throw new Error('Invalid request.');store.update(s=>{s.floatingButton=input.on;});applyFloating();broadcast();return true;
     case 'test-shortcut':if(!testMode)throw new Error('Unsupported action.');shortcut(input.action,true);return true;
     case 'models-catalog':return modelsState();
+    case 'models-refresh':{const refreshed=await models.refresh();send('nuttype:models-changed',{});return refreshed;}
     case 'model-download':{
       const entry=models.entry(input.id);if(modelDownload)throw new Error('Another model is downloading.');
       const since={modelPath:store.state.settings.modelPath,backend:store.state.settings.backend};
@@ -780,7 +782,7 @@ else{
     const firstStart=!fs.existsSync(path.join(dataRoot(),'nuttype.json'));
     try{store=new Store(dataRoot());}catch(error){dialog.showErrorBox('NutType data needs recovery',error.message);app.quit();return;}
     // Test only (desktop journey, NUTTYPE_TEST_HOLD_DOWNLOADS=1): downloads that stay open until cancelled, no network.
-    const heldFetch=async(_url,{signal})=>new Response(new ReadableStream({start(controller){controller.enqueue(new Uint8Array(1024));signal?.addEventListener('abort',()=>controller.error(new Error('aborted')));}}),{status:200});
+    const heldFetch=async(url,{signal})=>url===SOURCE_URL?new Response(fs.readFileSync(path.join(dataRoot(),'test-model-list.json'))):new Response(new ReadableStream({start(controller){controller.enqueue(new Uint8Array(1024));signal?.addEventListener('abort',()=>controller.error(new Error('aborted')));}}),{status:200});
     consent=new CloudConsent({file:path.join(dataRoot(),'cloud-cleanup.json'),cli,onChange:broadcast});
     // One relay service (one busy slot) for every listener the host opens.
     service=relayService({store,speech,onChange:broadcast});shareConsent=new ShareConsent(path.join(dataRoot(),'share.json'));

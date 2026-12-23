@@ -176,6 +176,13 @@ try{
   // Recommended comes first; the list scrolls inside its own box, so the page stays short.
   await page.getByLabel('Sort models').selectOption('recommended');assert.match(await page.locator('.model-row').first().innerText(),/Recommended/);
   assert.ok(await page.evaluate(()=>{const list=document.querySelector('#model-list');return list.scrollHeight>list.clientHeight&&document.documentElement.scrollHeight<4500;}));
+  // Refresh: a failure keeps the list; a new index replaces it in place, and models it adds are named.
+  {const source=JSON.parse(fs.readFileSync('node_modules/@handy-computer/models/catalog.json','utf8')),listFile=path.join(directory,'test-model-list.json'),refreshList=page.getByRole('button',{name:'Refresh model list'});
+    const canary=()=>page.evaluate(()=>window.nuttype.call('models-catalog').then(c=>[c.models.length,c.models.some(m=>m.name==='Canary 180M Flash')])),[total]=await canary();
+    await refreshList.click();await page.locator('#notice.error').waitFor();assert.deepEqual(await canary(),[total,true]);
+    fs.writeFileSync(listFile,JSON.stringify({...source,models:source.models.filter(model=>model.name!=='Canary 180M Flash')}));
+    await refreshList.click();await page.locator('#notice',{hasText:'Model list refreshed. No new models.'}).waitFor();assert.deepEqual(await canary(),[total-1,false]);
+    fs.writeFileSync(listFile,JSON.stringify(source));await refreshList.click();await page.locator('#notice',{hasText:'Model list refreshed. New: Canary 180M Flash.'}).waitFor();assert.deepEqual(await canary(),[total,true]);}
   // A save elsewhere keeps the list where it was scrolled and the search field focused.
   await page.evaluate(()=>{document.querySelector('#model-list').scrollTop=300;document.querySelector('#model-search').focus();});await page.evaluate(()=>window.nuttype.call('settings',{settings:{context:false}}));await page.waitForTimeout(300);
   assert.deepEqual(await page.evaluate(()=>[document.querySelector('#model-list').scrollTop,document.activeElement.id]),[300,'model-search']);await page.evaluate(()=>window.nuttype.call('settings',{settings:{context:true}}));
