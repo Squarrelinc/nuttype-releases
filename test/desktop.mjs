@@ -53,23 +53,46 @@ try{
   assert.equal((await page.evaluate(()=>window.nuttype.call('settings',{settings:{speechServer:'http://127.0.0.2:9'}}))).speechTokenSet,false);assert.equal(fs.existsSync(tokenFile),false);
   await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken);assert.equal((await page.evaluate(()=>window.nuttype.call('speech-token',{token:''}))).speechTokenSet,false);
   await page.evaluate(()=>window.nuttype.call('settings',{settings:{speechServer:'http://127.0.0.1:9'}}));await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken);
-  // Floating dictation button: on by default wherever it can stay on top; its hover stack and the switch work live.
+  // The one dictation bar: a pill at rest wherever it can stay on top; hover tools, dragging and the switch work live.
   const floatingAvailable=(await page.evaluate(()=>window.nuttype.call('state'))).floatingAvailable;
-  const floatingWindow=()=>instance.evaluate(({BrowserWindow})=>{const window=BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().endsWith('/floating.html'));return window?{shown:window.isVisible(),width:window.getBounds().width}:null;});
+  const barWindow=()=>instance.evaluate(({BrowserWindow})=>{const window=BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().endsWith('/overlay.html'));return {shown:window.isVisible(),...window.getBounds()};});
+  const barIs=async expected=>{for(let i=0;i<100;i++){const now=await barWindow();if(Object.entries(expected).every(([key,value])=>now[key]===value))return;await page.waitForTimeout(50);}assert.deepEqual(await barWindow(),expected);};
+  assert.equal(await instance.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().length),2,'the hub and one bar');
   if(floatingAvailable){
-    assert.deepEqual(await floatingWindow(),{shown:true,width:6});
-    const dock=instance.windows().find(window=>window.url().endsWith('/floating.html'));
-    // Headless input is window-relative: a real hover would chase the resize, so the pill gets its enter event directly.
-    await dock.locator('#dock').dispatchEvent('mouseenter');await dock.getByRole('button',{name:'Dictate',exact:true}).hover();
-    await dock.getByRole('tooltip').filter({hasText:'Dictate Ctrl + Win + Space'}).waitFor();
-    for(const name of ['Meeting record','Scratchpad'])await dock.getByRole('button',{name,exact:true}).waitFor();
-    assert.equal((await floatingWindow()).width,240);
-    await page.evaluate(()=>window.nuttype.call('floating-button',{on:false}));assert.equal((await floatingWindow()).shown,false);
-    await page.evaluate(()=>window.nuttype.call('floating-button',{on:true}));assert.deepEqual(await floatingWindow(),{shown:true,width:6});
-  }else assert.equal(await floatingWindow(),null);
-  // Settings form: every field and all five checkboxes belong to it (by form attribute); model search does not.
+    await barIs({shown:true,width:56,height:12});
+    const bar=instance.windows().find(window=>window.url().endsWith('/overlay.html'));
+    // Headless input is window-relative: a real hover would chase the resize, so the pill gets its move event directly.
+    await bar.locator('#bar').dispatchEvent('mousemove');await bar.getByRole('button',{name:'Dictate',exact:true}).hover();
+    await bar.getByRole('tooltip').filter({hasText:'Dictate Ctrl + Win + Space'}).waitFor();
+    for(const name of ['Meeting record','Scratchpad'])await bar.getByRole('button',{name,exact:true}).waitFor();
+    await barIs({width:240,height:92});
+    await bar.locator('#bar').dispatchEvent('mouseleave');await barIs({width:56});
+    // Drag to the left edge (the cursor is stubbed: headless has none): it snaps there upright and is remembered.
+    await instance.evaluate(({screen})=>{const {x,y,height}=screen.getPrimaryDisplay().workArea;globalThis.realCursor=screen.getCursorScreenPoint;globalThis.cursor={x:x+800,y:y+height-6};screen.getCursorScreenPoint=()=>globalThis.cursor;});
+    const act=act=>page.evaluate(act=>window.nuttype.call('bar',{act,x:28,y:6}),act);
+    await act('drag');await instance.evaluate(()=>{globalThis.cursor={x:40,y:300};});await act('drag');await act('drop');
+    await barIs({x:0,width:12,height:56});assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).bar.edge,'left');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(directory,'nuttype.json'),'utf8')).bar.edge,'left');
+    await bar.waitForFunction(()=>document.body.dataset.edge==='left');
+    assert.match(await page.evaluate(()=>window.nuttype.call('bar',{act:'size',mode:'huge'}).then(()=>'',error=>error.message)),/Invalid request/);
+    await instance.evaluate(({screen})=>{screen.getCursorScreenPoint=globalThis.realCursor;});
+    await page.evaluate(()=>window.nuttype.call('floating-button',{on:false}));await barIs({shown:false});
+    await page.evaluate(()=>window.nuttype.call('floating-button',{on:true}));await barIs({shown:true,width:12});
+  }else await barIs({shown:false});
+  // Settings: every saved field, and only those, saves by itself when changed. Model search and the paste path do not.
   await page.getByRole('button',{name:'Settings',exact:true}).click();
-  assert.deepEqual(await page.evaluate(()=>[...document.getElementById('settings-form').elements].map(x=>x.name).filter(Boolean).sort()),['autoPaste','autoTransform','backend','context','diarizationModelPath','excludedApps','historyDays','language','learnCorrections','llmModel','llmUrl','retainAudio','speechServer','speechToken','startup','theme']);
+  const saved=async()=>(await page.evaluate(()=>window.nuttype.call('state'))).settings;
+  const untilSaved=(key,value)=>page.waitForFunction(([key,value])=>window.nuttype.call('state').then(x=>x.settings[key]===value),[key,value]);
+  assert.deepEqual(await page.evaluate(()=>[...document.querySelectorAll('[data-setting]')].map(x=>x.dataset.setting).sort()),['autoPaste','autoTransform','backend','context','diarizationModelPath','excludedApps','historyDays','language','learnCorrections','llmModel','llmUrl','retainAudio','speechServer','speechToken','startup','theme']);
+  assert.equal(await page.getByRole('button',{name:'Save settings'}).count(),0);
+  await page.locator('#language option[value=fr]').waitFor({state:'attached'});await page.getByLabel('Dictation language').selectOption({label:'French'});await untilSaved('language','fr');
+  // The model list follows the dictation language.
+  await page.waitForFunction(()=>document.querySelector('#model-language').value==='fr');await page.getByLabel('Dictation language').selectOption('auto');await untilSaved('language','auto');
+  await page.getByLabel('Keep dictation audio for playback').check();await untilSaved('retainAudio',true);await page.getByLabel('Keep dictation audio for playback').uncheck();await untilSaved('retainAudio',false);
+  // A refused address is not saved: it stays in the field, marked, until corrected.
+  await page.getByLabel('Local language model',{exact:true}).fill('https://api.example.com/v1');await page.getByLabel('Model ID',{exact:true}).focus();
+  await page.locator('#llmUrl[aria-invalid=true]').waitFor();assert.equal(await page.locator('#notice.error').isVisible(),true);assert.equal((await saved()).llmUrl,'');
+  await page.getByLabel('Local language model',{exact:true}).fill('');await page.keyboard.press('Enter');await page.locator('#llmUrl:not([aria-invalid])').waitFor();assert.equal(await page.locator('#notice').isHidden(),true);
   // Press-to-set shortcut: click, hold keys, saved at once. Modifier-only saves on release; Esc cancels; overlap is refused and the old value stays.
   const field=page.locator('#scratchpadShortcut');
   await field.click();await page.keyboard.down('Control');await page.keyboard.down('Alt');await page.keyboard.press('KeyK');await page.keyboard.up('Alt');await page.keyboard.up('Control');
@@ -90,7 +113,7 @@ try{
   const talk=page.locator('#dictationShortcut');
   await talk.click();await page.keyboard.down('Control');await page.keyboard.down('Meta');await page.keyboard.up('Meta');await page.keyboard.up('Control');
   await page.getByText('Shortcut saved: Ctrl + Win.').waitFor();assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.dictationShortcut,'Control+Super');
-  if(floatingAvailable)assert.equal(await page.getByLabel('Floating dictation button',{exact:true}).isChecked(),true);
+  if(floatingAvailable)assert.equal(await page.getByLabel('Show dictation bar at all times',{exact:true}).isChecked(),true);
   // Transcribe with, signed out: only the route used without a computer (the paired speech server here) and where to sign in; listing computers is refused.
   const transcribeWith=page.getByLabel('Transcribe with',{exact:true});assert.equal(await transcribeWith.isDisabled(),true);assert.deepEqual(await transcribeWith.locator('option').allInnerTexts(),['Your speech server (no signed-in computer)']);
   await page.locator('#transcribe-with-note',{hasText:'Sign in under Environments, Account, to transcribe on your other computers.'}).waitFor();
@@ -103,14 +126,20 @@ try{
   assert.equal(await page.locator('#startup-row .t3-row-text').count(),1);
   await page.getByText('Your speech server · then this computer',{exact:true}).waitFor();
   await page.getByText('Advanced',{exact:true}).click();await page.getByText('Saved for this server. Leave empty to keep.').waitFor();
-  await page.getByLabel('Speech server',{exact:true}).fill('http://127.0.0.3:9');await page.getByRole('button',{name:'Save settings',exact:true}).click();
+  await page.getByLabel('Speech server',{exact:true}).fill('http://127.0.0.3:9');await page.keyboard.press('Tab');
   await page.getByText('Paste the device token from that server.').waitFor();
   // Saved in place: the route row follows main, no redraw.
   await page.getByText('This computer · speech server has no pairing token',{exact:true}).waitFor();
   await transcribeWith.locator('option',{hasText:/^This computer$/}).waitFor({state:'attached'});
-  // A token saved with the form leaves the field empty, so a later URL-only save cannot bind it to another server.
-  await page.getByLabel('Speech server token',{exact:true}).fill(speechToken);await page.getByRole('button',{name:'Save settings',exact:true}).click();
+  // A saved token leaves the field empty, so it never lingers beside another server's address.
+  await page.getByLabel('Speech server token',{exact:true}).fill(speechToken);await page.keyboard.press('Tab');
   await page.getByText('Saved for this server. Leave empty to keep.').waitFor();assert.equal(await page.getByLabel('Speech server token',{exact:true}).inputValue(),'');
+  // A token typed beside a refused address is not saved for the old server, nor kept for the next address.
+  const serverField=page.getByLabel('Speech server',{exact:true}),tokenField=page.getByLabel('Speech server token',{exact:true}),savedToken=fs.readFileSync(tokenFile,'utf8');
+  await serverField.fill('gpu-box:8754');await page.keyboard.press('Tab');await page.locator('#speechServer[aria-invalid=true]').waitFor();
+  await tokenField.fill('U'.repeat(43));await page.keyboard.press('Tab');await page.locator('#speechToken[aria-invalid=true]').waitFor();assert.equal(fs.readFileSync(tokenFile,'utf8'),savedToken);assert.equal(await tokenField.inputValue(),'');
+  await serverField.fill('http://127.0.0.4:9');await page.keyboard.press('Tab');await untilSaved('speechServer','http://127.0.0.4:9');assert.equal(fs.existsSync(tokenFile),false);
+  await tokenField.fill('U'.repeat(43));await page.keyboard.press('Tab');await page.locator('#speechToken:not([aria-invalid])').waitFor();assert.deepEqual(JSON.parse(fs.readFileSync(tokenFile,'utf8')),{origin:'http://127.0.0.4:9',token:'U'.repeat(43)});
   await page.getByRole('button',{name:'Forget token',exact:true}).click();await page.getByText('Paste the device token from that server.').waitFor();assert.equal(await page.getByRole('button',{name:'Forget token',exact:true}).count(),0);assert.equal(fs.existsSync(tokenFile),false);
   await page.evaluate(()=>window.nuttype.call('settings',{settings:{speechServer:''}}));
   // Cloud relay card: state carries status only, a bad code is refused before any file or network use.
@@ -144,12 +173,19 @@ try{
   assert.ok(await modelRow.getByRole('button',{name:/^Download/}).isVisible());
   await page.getByLabel('Search models').fill('');await page.getByLabel('Sort models').selectOption('size');
   assert.ok(await page.locator('.model-row').count()>5);
-  // A download (held open by the test fetcher) shows Cancel from main's state. While it runs another model is saved
-  // and the language is edited without saving; Cancel ends the download and leaves both. Save can no longer touch the
-  // speech model: the form has no model field.
+  // Recommended comes first; the list scrolls inside its own box, so the page stays short.
+  await page.getByLabel('Sort models').selectOption('recommended');assert.match(await page.locator('.model-row').first().innerText(),/Recommended/);
+  assert.ok(await page.evaluate(()=>{const list=document.querySelector('#model-list');return list.scrollHeight>list.clientHeight&&document.documentElement.scrollHeight<4500;}));
+  // A save elsewhere keeps the list where it was scrolled and the search field focused.
+  await page.evaluate(()=>{document.querySelector('#model-list').scrollTop=300;document.querySelector('#model-search').focus();});await page.evaluate(()=>window.nuttype.call('settings',{settings:{context:false}}));await page.waitForTimeout(300);
+  assert.deepEqual(await page.evaluate(()=>[document.querySelector('#model-list').scrollTop,document.activeElement.id]),[300,'model-search']);await page.evaluate(()=>window.nuttype.call('settings',{settings:{context:true}}));
+  // Use existing names what is wrong with a pasted path; nothing is copied.
+  for(const [text,message] of [[path.join(directory,'nowhere'),'Nothing was found at that path.'],[directory,'No new model from this list was found there.']]){await page.getByLabel('Model file or folder path').fill(text);await page.getByRole('button',{name:'Use existing',exact:true}).click();await page.locator('#notice.error',{hasText:message}).waitFor();}
+  // A download (held open by the test fetcher) shows Cancel from main's state. While it runs another model and
+  // language are saved; Cancel ends the download and leaves both. No field on this page holds the speech model.
   await page.getByRole('button',{name:'Settings',exact:true}).click();await page.locator('#models-body .model-row').first().waitFor();
   assert.equal(await page.locator('#modelPath').count(),0);
-  await page.getByLabel('Dictation language').fill('fr');
+  await page.getByLabel('Dictation language').selectOption('de');await untilSaved('language','de');
   await page.getByLabel('Search models').fill('Canary 180M');
   const canaryRow=page.locator('.model-row',{hasText:'Canary 180M Flash'}),canaryId='handy-computer/canary-180m-flash-gguf';
   await canaryRow.getByRole('button',{name:/^Download/}).click();await canaryRow.getByRole('button',{name:'Cancel'}).waitFor();
@@ -159,7 +195,7 @@ try{
   await page.locator('#models-body').getByText('other.gguf',{exact:true}).waitFor();
   await canaryRow.getByRole('button',{name:'Cancel'}).click();
   await canaryRow.getByRole('button',{name:/^Download/}).waitFor({timeout:30000});
-  assert.equal(await page.getByLabel('Dictation language').inputValue(),'fr');
+  assert.equal(await page.getByLabel('Dictation language').inputValue(),'de');
   assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.modelPath,otherModel);
   // A saved model that later disappears does not block saving other settings; model-use-file refuses non-model paths.
   const upperModel=path.join(directory,'Upper.GGUF');fs.writeFileSync(upperModel,'');
@@ -188,7 +224,7 @@ try{
   await page.evaluate(id=>{window.nuttype.call('model-download',{id}).catch(()=>{});return true;},gigaId);
   await page.waitForFunction(id=>window.nuttype.call('models-catalog').then(c=>c.downloading===id),gigaId);
   await page.reload();await page.getByRole('button',{name:'Settings',exact:true}).click();await page.getByLabel('Model language').selectOption('en');
-  const gigaRow=page.locator('.model-row',{hasText:'GigaAM'});await gigaRow.getByRole('button',{name:'Cancel'}).waitFor();
+  const gigaRow=page.locator(`.model-row[data-model="${gigaId}"]`);await gigaRow.getByRole('button',{name:'Cancel'}).waitFor();
   await gigaRow.getByRole('button',{name:'Cancel'}).click();await gigaRow.waitFor({state:'detached',timeout:30000});
   await page.getByRole('button',{name:'Home',exact:true}).click();
   const toHub=value=>instance.evaluate(({BrowserWindow},value)=>BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().endsWith('/index.html')).webContents.send('nuttype:status',value),value);
@@ -199,7 +235,7 @@ try{
   const fakeInputs=await page.evaluate(async()=>(await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind==='audioinput'&&!['default','communications'].includes(x.deviceId)).map(x=>({id:x.deviceId,label:x.label})));
   assert.ok(fakeInputs.length>=1&&fakeInputs.every(x=>x.label));const fake=fakeInputs.at(-1);
   await page.getByLabel('Connected microphone to add').selectOption(fake.id);await page.getByRole('button',{name:'Add microphone',exact:true}).click();
-  await page.locator('#mic-list li',{hasText:fake.label}).filter({hasText:'Expected first choice'}).waitFor();
+  await page.locator('#mic-list li',{hasText:fake.label}).filter({hasText:'First connected'}).waitFor();
   const gone={kind:'device',id:'unplugged-test-id',label:'Unplugged test mic'};
   for(const bad of [[{kind:'default'},{kind:'default'}],[gone,gone,{kind:'default'}],[{kind:'device',id:'x',label:'',extra:1},{kind:'default'}],'x'])
     assert.match(await page.evaluate(order=>window.nuttype.call('mic-priority',{order}).then(()=>'saved',error=>error.message),bad),/microphone|Microphone/);
@@ -207,7 +243,7 @@ try{
   assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).settings.microphone,gone.id);
   await page.getByRole('button',{name:'Home',exact:true}).click();await page.getByRole('button',{name:'Settings',exact:true}).click();
   await page.locator('#mic-list li',{hasText:'Unplugged test mic'}).filter({hasText:'Not connected'}).waitFor();
-  await page.locator('#mic-list li',{hasText:fake.label}).filter({hasText:'Expected first choice'}).waitFor();
+  await page.locator('#mic-list li',{hasText:fake.label}).filter({hasText:'First connected'}).waitFor();
   await page.getByRole('button',{name:`Move ${fake.label} up`,exact:true}).click();await page.locator('#mic-list li').first().filter({hasText:fake.label}).waitFor();
   assert.equal(await page.evaluate(()=>document.activeElement?.getAttribute('aria-label')),`Move ${fake.label} down`);
   const micOrder=[{kind:'device',id:fake.id,label:fake.label},gone,{kind:'default'}];
@@ -216,7 +252,7 @@ try{
   await page.evaluate(()=>{const media=navigator.mediaDevices,real=media.getUserMedia.bind(media);window.micStreams=[];media.getUserMedia=async constraints=>{const stream=await real(constraints);window.micStreams.push(stream);return stream;};});
   await page.getByRole('button',{name:'Record test',exact:true}).click();await page.getByText('Recording up to 10 seconds').waitFor();await page.waitForTimeout(1200);
   await page.waitForFunction(()=>document.querySelector('#mic-test-level').value>0);
-  await page.getByRole('button',{name:'Stop',exact:true}).first().click();
+  await page.locator('[data-action=mic-test-stop]').click();
   await page.locator('#mic-test-state',{hasText:`recorded with ${fake.label}`}).waitFor();
   assert.ok(await page.getByRole('button',{name:'Play test',exact:true}).isEnabled());
   await page.getByRole('button',{name:'Play test',exact:true}).click();await page.locator('#mic-test-state',{hasText:'Playback finished'}).waitFor({timeout:15000});
@@ -237,7 +273,7 @@ try{
   assert.equal((await page.evaluate(()=>window.nuttype.call('state'))).history.length,historyBefore);
   // Blank retention never saves as 0 days (0 prunes every dictation): the setting keeps its value.
   {const before=await page.evaluate(()=>window.nuttype.call('state'));assert.ok(before.settings.historyDays>0);
-    await page.getByRole('button',{name:'Settings',exact:true}).click();await page.getByLabel('History retention · days').fill('');await page.getByRole('button',{name:'Save settings',exact:true}).click();
+    await page.getByRole('button',{name:'Settings',exact:true}).click();await page.getByLabel('History retention · days').fill('');await page.keyboard.press('Tab');
     await page.locator('#notice',{hasText:'History retention needs a whole number of days.'}).waitFor();
     const after=await page.evaluate(()=>window.nuttype.call('state'));assert.equal(after.history.length,before.history.length);assert.equal(after.settings.historyDays,before.settings.historyDays);}
   // Restore keeps this installation's microphone, also a legacy-only choice, even from an export that clears it.
@@ -245,10 +281,18 @@ try{
   const restoreFile=path.join(directory,'restore.json');
   await instance.evaluate(({dialog},file)=>{dialog.showSaveDialog=async()=>({canceled:false,filePath:file});dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});dialog.showMessageBox=async()=>({response:1});},restoreFile);
   await page.evaluate(()=>window.nuttype.call('export',{includeContent:true}));assert.equal(JSON.parse(fs.readFileSync(restoreFile,'utf8')).settings.microphone,'');
+  {const backup=JSON.parse(fs.readFileSync(restoreFile,'utf8'));backup.history.unshift({id:'old-dictation',createdAt:new Date(Date.now()-10*86400000).toISOString(),text:'Old words',raw:'Old words',duration:1});fs.writeFileSync(restoreFile,JSON.stringify(backup));}
   const restoredData=await page.evaluate(()=>window.nuttype.call('import'));
   assert.equal(restoredData.settings.microphone,'legacy-test-id');assert.deepEqual(restoredData.microphones,[{kind:'device',id:'legacy-test-id',label:''},{kind:'default'}]);
   await page.evaluate(order=>window.nuttype.call('mic-priority',{order}),micOrder);
   await page.reload();await page.waitForSelector('.speak-key');
+  // Shorter retention that would delete dictations asks first: No keeps both, Yes deletes. One that deletes nothing never asks.
+  {await page.getByRole('button',{name:'Settings',exact:true}).click();await page.evaluate(()=>{window.asked=[];window.confirm=message=>{window.asked.push(message);return window.answer;};window.answer=false;});
+    const retention=page.getByLabel('History retention · days'),hasOld=async()=>(await page.evaluate(()=>window.nuttype.call('state'))).history.some(x=>x.id==='old-dictation');
+    await retention.fill('20');await page.keyboard.press('Tab');await untilSaved('historyDays',20);assert.deepEqual(await page.evaluate(()=>window.asked),[]);
+    await retention.fill('5');await page.keyboard.press('Tab');await page.waitForFunction(()=>window.asked.length);assert.deepEqual(await page.evaluate(()=>window.asked),['Delete 1 dictation older than 5 days now?']);assert.equal(await retention.inputValue(),'20');assert.equal((await saved()).historyDays,20);assert.equal(await hasOld(),true);
+    await page.evaluate(()=>{window.answer=true;});await retention.fill('5');await page.keyboard.press('Tab');await untilSaved('historyDays',5);assert.equal(await hasOld(),false);
+    await page.getByRole('button',{name:'Home',exact:true}).click();}
   const stubModel=path.join(directory,'stub.gguf');fs.writeFileSync(stubModel,'');await page.evaluate(modelPath=>window.nuttype.call('settings',{settings:{modelPath}}),stubModel);
   // Reload mid-recording loses the capture: main cancels it and the key works again.
   await page.locator('.speak-key').click();await page.waitForFunction(()=>document.body.dataset.phase==='recording');
@@ -261,11 +305,14 @@ try{
   await page.locator('.speak-key').click();await page.waitForFunction(()=>document.body.dataset.phase==='recording');
   assert.equal(await page.evaluate(async()=>{window.testMedia.reject(new Error('Late device failure.'));await new Promise(done=>setTimeout(done,300));return window.testMedia.streams[0].getAudioTracks()[0].readyState;}),'live');
   await page.evaluate(()=>window.nuttype.call('cancel'));await page.waitForFunction(()=>document.body.dataset.phase==='idle');await page.reload();await page.waitForSelector('.speak-key');
-  // A dock hold released after a cancel and a new recording leaves the new recording alone.
+  // A dictation started anywhere uses the same window: waveform while it runs, pill again after.
+  await page.evaluate(()=>window.nuttype.call('record',{destination:'draft'}));await barIs({shown:true,...(floatingAvailable?{width:48,height:168}:{width:168,height:48})});
+  await page.evaluate(()=>window.nuttype.call('cancel'));await barIs(floatingAvailable?{shown:true,width:12}:{shown:false});await page.waitForFunction(()=>document.body.dataset.phase==='idle');
+  // A bar hold released after a cancel and a new recording leaves the new recording alone.
   if(floatingAvailable){const call=(action,input)=>page.evaluate(([action,input])=>window.nuttype.call(action,input),[action,input]);
-    await call('floating',{act:'press'});await page.waitForFunction(()=>document.body.dataset.phase==='recording');await call('cancel');await page.waitForFunction(()=>document.body.dataset.phase==='idle');
+    await call('bar',{act:'press'});await page.waitForFunction(()=>document.body.dataset.phase==='recording');await call('cancel');await page.waitForFunction(()=>document.body.dataset.phase==='idle');
     await call('record',{destination:'draft'});await page.waitForFunction(()=>document.body.dataset.phase==='recording');
-    await call('floating',{act:'release'});await page.waitForTimeout(500);assert.equal((await call('state')).status.phase,'recording');
+    await call('bar',{act:'release'});await page.waitForTimeout(500);assert.equal((await call('state')).status.phase,'recording');
     await call('cancel');await page.waitForFunction(()=>document.body.dataset.phase==='idle');}
   // Reload mid-transcription keeps the busy label; a speech server that never answers holds main in processing.
   await page.evaluate(speechServer=>window.nuttype.call('settings',{settings:{speechServer}}),stubUrl);await page.evaluate(token=>window.nuttype.call('speech-token',{token}),speechToken);
@@ -290,9 +337,9 @@ try{
   await overlay.waitForFunction(()=>document.querySelector('#copy').hidden);
   const toOverlay=(channel,value)=>instance.evaluate(({BrowserWindow},[channel,value])=>BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().endsWith('/overlay.html')).webContents.send(channel,value),[channel,value]);
   await toOverlay('nuttype:status',{phase:'recording',message:'Listening…'});await toOverlay('nuttype:level',0.7);
-  await overlay.waitForFunction(()=>document.querySelector('#state').textContent==='Listening…'&&document.querySelector('#message').textContent===''&&document.querySelector('#level').value===0.7);
+  await overlay.waitForFunction(()=>document.querySelector('#state').textContent==='Listening…'&&document.querySelector('#message').textContent===''&&document.querySelector('#wave').lastElementChild.style.transform.includes('0.7'));
   await toOverlay('nuttype:status',{phase:'processing',message:'Finishing recording…'});
-  await overlay.waitForFunction(()=>document.querySelector('#message').textContent==='Finishing recording…'&&document.querySelector('#level').value===0);
+  await overlay.waitForFunction(()=>document.querySelector('#message').textContent==='Finishing recording…'&&document.querySelector('#wave').lastElementChild.style.transform.includes('0.14'));
   await toOverlay('nuttype:status',{phase:'rewriting',message:'Applying your edit…'});
   await overlay.waitForFunction(()=>document.querySelector('#state').textContent==='Rewriting…'&&document.querySelector('#message').textContent==='Applying your edit…');
   // Stop using survives a restart even with a discoverable model on disk (auto-selection only on the very first start).

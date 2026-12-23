@@ -8,7 +8,7 @@ const icons={home:'M4 11l8-7 8 7v9h-5v-6H9v6H4z',history:'M12 7v5l3 2M21 12a9 9 
 const icon=id=>`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[id]}"/></svg>`;
 const groups=[['Write',[['home','Home'],['history','History'],['scratchpad','Scratchpad']]],['Vocabulary',[['dictionary','Dictionary'],['snippets','Snippets'],['styles','Style'],['transforms','Transforms']]],['Meetings',[['meetings','Meetings'],['insights','Insights']]],['Settings',[['settings','Settings']]],['Connections',[['environments','Environments'],['sharing','Sharing & access']]]];
 const pages=groups.flatMap(([,items])=>items);
-const titles={home:'Hold your shortcut and talk. Words go where your cursor is.',history:'Every dictation, original and cleaned. Stored on this computer.',dictionary:'Names and terms NutType should always spell your way.',snippets:'Say a short trigger and NutType writes the full text.',styles:'How much NutType edits, and how it sounds in each kind of app.',transforms:'Rewrite selected text with your local language model.',scratchpad:'Drafts and notes, saved on this computer as you type.',meetings:'Record, transcribe and summarise meetings on this computer.',insights:'How much you dictate, from history on this computer.',environments:'Where NutType turns your speech into text.',sharing:'Use your phone with the speech model on this computer.',settings:'Input, transcription, cleanup and privacy.'};
+const titles={home:'Hold your shortcut and talk. Words go where your cursor is.',history:'Every dictation, original and cleaned. Stored on this computer.',dictionary:'Names and terms NutType should always spell your way.',snippets:'Say a short trigger and NutType writes the full text.',styles:'How much NutType edits, and how it sounds in each kind of app.',transforms:'Rewrite selected text with your local language model.',scratchpad:'Drafts and notes, saved on this computer as you type.',meetings:'Record, transcribe and summarise meetings on this computer.',insights:'How much you dictate, from history on this computer.',environments:'Where NutType turns your speech into text.',sharing:'Use your phone with the speech model on this computer.',settings:'Changes save as you make them.'};
 let state,page='home',practiceDraft='',selectedNote='',noteTabs=[],saveTimer,entryEdit,selectedMeeting='',meetingSeconds=0,meetingTimer,meetingSource='';
 const html=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const date=value=>new Date(value).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
@@ -16,7 +16,12 @@ const field=(label,name,value='',type='text',help='')=>`<div class="field"><labe
 const button=(label,action,id='',extra='')=>`<button type="button" data-action="${action}" data-id="${html(id)}" ${extra}>${label}</button>`;
 const empty=(title,text)=>`<div class="empty"><h2>${title}</h2><p>${text}</p></div>`;
 const key=value=>`<kbd class="key">${html(value.replaceAll('Control','Ctrl').replaceAll('Super','Win'))}</kbd>`;
-function notice(message,error=false){$('notice').textContent=message;$('notice').hidden=!message;$('notice').classList.toggle('error',error);}
+let noticeTimer;
+function notice(message,error=false){
+  $('notice').textContent=message;$('notice').hidden=!message;$('notice').classList.toggle('error',error);
+  // Settings: the notice floats over the page, so a finished one leaves by itself. Errors and running work stay.
+  clearTimeout(noticeTimer);if(page==='settings'&&message&&!error&&!message.endsWith('…'))noticeTimer=setTimeout(()=>notice(''),6000);
+}
 function ask(message,value=''){
   return new Promise(resolve=>{
     const modal=document.createElement('dialog');modal.innerHTML=`<form method="dialog"><h2>${html(message)}</h2><input aria-label="${html(message)}" value="${html(value)}"><div class="actions"><button value="cancel">Cancel</button><button value="ok" class="primary">Continue</button></div></form>`;
@@ -30,14 +35,39 @@ const megabytes=bytes=>`${Math.round(bytes/1048576)} MB`;
 // arrive late and must not hide a newer download's Cancel).
 const newestCatalog=latestOnly(()=>call('models-catalog'));
 async function loadModels(){const catalog=await newestCatalog();if(!catalog)return;modelCatalog=catalog;for(const id of Object.keys(modelProgress))if(id!==modelCatalog.downloading)delete modelProgress[id];drawModels();}
-// After a model action: new state and catalog without rebuilding the Settings form (unsaved edits stay). The speech
-// model lives only in the Models card, so Save can never undo a model choice.
+// After a model action: new state and catalog without rebuilding the Settings page (text being typed stays).
 async function afterModelChange(){await refresh(false);await loadModels();}
 function modelLanguageNow(){const c=modelCatalog;return modelLanguage||(c.language&&c.language!=='auto'?c.language.split('-')[0]:'en');}
+const languageNames=new Intl.DisplayNames(['en'],{type:'language'});
+const languageName=code=>{try{return languageNames.of(code)??code;}catch{return code;}};
+// Redraws only real changes, and keeps scroll and focus: a save elsewhere on the page must not move the list or swallow a click.
+function redraw(box,content){
+  if(box.drawn===content)return;
+  const top=box.scrollTop,active=box.contains(document.activeElement)?document.activeElement:null,{action,id}=active?.dataset??{},row=active?.closest('[data-model]')?.dataset.model;
+  box.innerHTML=box.drawn=content;box.scrollTop=top;
+  if(!active)return;
+  const rowNow=row&&[...box.querySelectorAll('[data-model]')].find(node=>node.dataset.model===row);
+  const same=active.id?$(active.id):[...box.querySelectorAll('[data-action]')].find(node=>node.dataset.action===action&&node.dataset.id===id);
+  (same??rowNow?.querySelector('button'))?.focus({preventScroll:true});
+}
 function drawModels(){
   const box=$('models-body');if(!box||!modelCatalog)return;
-  const languages=[...new Set(modelCatalog.models.flatMap(model=>model.languages))].sort(),language=modelLanguageNow();
-  box.innerHTML=`${modelCatalog.error?`<p class="error" role="alert">${html(modelCatalog.error)}</p>`:''}<div class="toolbar"><input id="model-search" type="search" placeholder="Search models" aria-label="Search models" value="${html(modelQuery)}"><select id="model-language" aria-label="Model language">${languages.map(code=>`<option value="${html(code)}" ${code===language?'selected':''}>${html(code)}</option>`).join('')}</select><select id="model-sort" aria-label="Sort models">${[['recommended','Recommended'],['accuracy','Accuracy'],['speed','Speed'],['size','Size']].map(([value,label])=>`<option value="${value}" ${value===modelSort?'selected':''}>${label}</option>`).join('')}</select></div><p class="muted">Grades and seconds per 30 s come from Handy's reference hardware, not this computer. Downloads come from Hugging Face and are checked before use.</p><ul id="model-list" class="model-list"></ul><p class="muted">Current speech model: <strong>${html(modelCatalog.current.split(/[\\/]/).pop()||'none')}</strong></p><div class="toolbar">${state.models.length?`<select id="other-model" aria-label="Other model files on this computer">${state.models.map(model=>`<option value="${html(model.path)}">${html(model.name)}</option>`).join('')}</select>${button('Use this file','use-other-model')}`:''}${button('Browse model…','browse-model')}${modelCatalog.current?button('Stop using','model-stop-using'):''}</div>`;
+  const c=modelCatalog,codes=[...new Set(c.models.flatMap(model=>model.languages))].sort((a,b)=>languageName(a).localeCompare(languageName(b))),language=modelLanguageNow();
+  if(!$('model-list')){
+    box.innerHTML=`<div id="model-current"></div><div class="t3-sub"><div class="toolbar model-tools"><input id="model-search" type="search" placeholder="Search models" aria-label="Search models" value="${html(modelQuery)}"><select id="model-language" aria-label="Model language">${codes.map(code=>`<option value="${html(code)}">${html(languageName(code))}</option>`).join('')}</select><select id="model-sort" aria-label="Sort models">${[['recommended','Recommended'],['accuracy','Accuracy'],['speed','Speed'],['size','Size']].map(([value,label])=>`<option value="${value}">${label}</option>`).join('')}</select></div><ul id="model-list" class="model-list" aria-label="Speech models"></ul><p class="hint">Grades and seconds per 30 s use Handy's reference hardware, not this computer. Downloads come from Hugging Face and are checked before use.</p><div class="toolbar model-tools"><input id="existing-model" placeholder="Already downloaded? Paste the model file or folder path" aria-label="Model file or folder path">${button('Use existing','model-use-existing')}</div></div><div id="model-files"></div>`;
+    $('model-sort').value=modelSort;
+  }
+  $('model-language').value=language;
+  const current=c.models.find(model=>model.selected),file=c.current.split(/[\\/]/).pop();
+  redraw($('model-current'),(c.error?`<p class="error t3-sub" role="alert">${html(c.error)}</p>`:'')+row('Speech model',current?`<strong>${html(current.name)}</strong> · ${megabytes(current.size)} · ${current.damaged?'Damaged':'Ready'}`:file?`<strong>${html(file)}</strong>`:'None selected. Download one below to start dictating.',c.current&&!current?button('Stop using','model-stop-using'):''));
+  redraw($('model-files'),row('Other model file','Any other GGUF speech model on this computer.',`${state.models.length?`<select id="other-model" aria-label="Other model files on this computer">${state.models.map(model=>`<option value="${html(model.path)}">${html(model.name)}</option>`).join('')}</select>${button('Use this file','use-other-model')}`:''}${button('Browse…','browse-model','','aria-label="Browse for a model file"')}`));
+  const spoken=$('language'),saved=state.settings.language;
+  if(spoken){
+    redraw(spoken,[['auto','Auto'],...codes.map(code=>[code,languageName(code)]),...(saved==='auto'||codes.includes(saved)?[]:[[saved,languageName(saved)]])].map(([value,label])=>`<option value="${html(value)}">${html(label)}</option>`).join(''));
+    spoken.value=saved;
+    const wrong=current&&saved!=='auto'&&!current.languages.includes(saved.split('-')[0]);
+    $('language-note').textContent=wrong?`${current.name} does not support ${languageName(saved)}. Choose another model or language.`:'Auto lets the model detect the language.';$('language-note').classList.toggle('warning',!!wrong);
+  }
   drawModelList();
 }
 function drawModelList(){
@@ -45,21 +75,22 @@ function drawModelList(){
   const c=modelCatalog,language=modelLanguageNow(),tier=c.tier,roles=c.roles[tier]?.[language]??{};
   const role={};for(const [key,label] of [['recommended','Recommended'],['faster','Faster'],['accurate','More accurate']])if(roles[key])role[roles[key]]=label;
   const error=model=>model.benchmark.accuracy[language]?.errorPercent??Infinity,wait=model=>model.benchmark.secondsPer30s[tier]??Infinity;
-  const order={recommended:(a,b)=>(role[b.id]?1:0)-(role[a.id]?1:0)||error(a)-error(b),accuracy:(a,b)=>error(a)-error(b),speed:(a,b)=>wait(a)-wait(b),size:(a,b)=>a.size-b.size}[modelSort];
+  const rank=model=>{const at=[roles.recommended,roles.faster,roles.accurate].indexOf(model.id);return at<0?3:at;};
+  const order={recommended:(a,b)=>rank(a)-rank(b)||error(a)-error(b),accuracy:(a,b)=>error(a)-error(b),speed:(a,b)=>wait(a)-wait(b),size:(a,b)=>a.size-b.size}[modelSort];
   const query=modelQuery.trim().toLowerCase();
   const models=c.models.filter(model=>(model.id===c.downloading||model.languages.includes(language)&&(!query||`${model.name} ${model.description}`.toLowerCase().includes(query)))).sort((a,b)=>(b.selected-a.selected)||(b.installed-a.installed)||order(a,b));
-  list.innerHTML=models.map(model=>modelRow(model,language,tier,role[model.id])).join('')||'<li class="muted">No models match.</li>';
+  redraw(list,models.map(model=>modelRow(model,language,tier,role[model.id])).join('')||'<li class="empty">No models match.</li>');
 }
 function modelRow(model,language,tier,role){
   const accuracy=model.benchmark.accuracy[language],seconds=model.benchmark.secondsPer30s[tier],progress=modelProgress[model.id],none=!modelCatalog.current;
   const actions={
     busy:()=>`<progress max="${model.size}" ${progress!==undefined?`value="${progress}"`:''} aria-label="Downloading ${html(model.name)}"></progress>${button('Cancel','model-cancel',model.id)}`,
     damaged:()=>`<span class="badge">Damaged</span>${model.selected?button('Stop using','model-stop-using',model.id):button('Delete','model-remove',model.id)}`,
-    selected:()=>`<span class="badge">Selected</span>${button('Stop using','model-stop-using',model.id)}`,
+    selected:()=>`<span class="badge ok">Selected</span>${button('Stop using','model-stop-using',model.id)}`,
     installed:()=>`${button('Use model','model-use',model.id)}${button('Delete','model-remove',model.id)}`,
-    available:()=>`${model.t3?button("Use T3 Code's copy",'model-use-t3',model.id):''}${button(none?'Download and use':'Download','model-download',model.id,'class="primary"')}${button('Use existing…','model-use-existing',model.id)}`,
+    available:()=>`${model.t3?button("Use T3 Code's copy",'model-use-t3',model.id):''}${button(none?'Download and use':'Download','model-download',model.id,none&&role==='Recommended'?'class="primary"':'')}`,
   }[rowState(model,{downloading:modelCatalog.downloading})]();
-  return `<li class="model-row" data-model="${html(model.id)}"><div><strong>${html(model.name)}</strong>${role?` <span class="badge">${role}</span>`:''}<p class="muted">${html(model.description)}</p><p class="muted">${accuracy?`${html(language)}: ${html(accuracy.grade)} (${accuracy.errorPercent}% error)`:'Not benchmarked for this language'} · ${seconds!=null?`${seconds.toFixed(2)} s / 30 s`:'speed not measured'} · ${model.languages.length} language${model.languages.length===1?'':'s'} · ${megabytes(model.size)} · <a href="${html(model.licenseUrl)}" data-action="open-license">${html(model.license)}</a></p></div><div class="toolbar">${actions}</div></li>`;
+  return `<li class="model-row" data-model="${html(model.id)}"><div class="model-text"><h4>${html(model.name)}${role?` <span class="badge">${role}</span>`:''}</h4><p>${html(model.description)}</p><p class="facts"><span>${html(languageName(language))}: ${accuracy?`<b>${html(accuracy.grade)}</b> (${accuracy.errorPercent}% error)`:'not measured'}</span><span>Speed: ${seconds!=null?`<b>${seconds.toFixed(2)} s</b> / 30 s`:'not measured'}</span><span>${model.languages.length} language${model.languages.length===1?'':'s'}</span><span>${megabytes(model.size)}</span><a href="${html(model.licenseUrl)}" data-action="open-license">${html(model.license)}</a></p></div><div class="toolbar">${actions}</div></li>`;
 }
 async function call(action,input){try{return await api.call(action,input);}catch(error){notice(error.message,true);throw error;}}
 // Live status events win over a state snapshot that may be older.
@@ -144,11 +175,11 @@ function insights(){
 }
 // T3 Code layout: sections of rows, title and description left, one control right. Classes apply only on .settings-like pages.
 const row=(title,desc,control,forId='',extra='')=>`<div class="t3-row"${extra}><div class="t3-row-text">${forId?`<label class="t3-title" for="${forId}">${title}</label>`:`<h3 class="t3-title">${title}</h3>`}${desc?`<p>${desc}</p>`:''}</div><div class="t3-row-control">${control}</div></div>`;
-const section=(title,body,id='')=>`<section class="t3-section"${id?` id="${id}"`:''}><h2>${title}</h2><div class="t3-card">${body}</div></section>`;
-// Fields join #settings-form by attribute: the page holds other inputs (model search, mic add) that must not submit it.
-const input=(id,value='',type='text')=>type==='textarea'?`<textarea id="${id}" name="${id}" form="settings-form">${html(value)}</textarea>`:`<input id="${id}" name="${id}" type="${type}" value="${html(value)}" form="settings-form">`;
+const section=(title,body,hint='')=>`<section class="t3-section"><h2>${title}</h2>${hint}<div class="t3-card">${body}</div></section>`;
+// data-setting fields save by themselves when changed (saveField).
+const input=(id,value='',type='text',extra='')=>type==='textarea'?`<textarea id="${id}" data-setting="${id}" ${extra}>${html(value)}</textarea>`:`<input id="${id}" data-setting="${id}" type="${type}" value="${html(value)}" ${extra}>`;
 // Shortcut fields are read-only: click, press the keys, and the new shortcut saves and binds at once.
-const shortcutField=(id,value)=>`<input id="${id}" type="text" readonly class="shortcut-field" data-shortcut="${id}" value="${html(value)}" aria-describedby="${id}-help"><small id="${id}-help" class="muted">Click, then press the new keys. Esc cancels.</small>`;
+const shortcutField=(id,value)=>`<input id="${id}" type="text" readonly class="shortcut-field" data-shortcut="${id}" value="${html(value)}" aria-describedby="shortcut-help">`;
 let captureSeq=0;
 function shortcutCapture(field){
   const id=++captureSeq,saved=field.value,held=new Set();let done=false;
@@ -174,7 +205,35 @@ function shortcutCapture(field){
   field.addEventListener('keydown',down,true);field.addEventListener('keyup',up,true);field.addEventListener('blur',stop);
   call('shortcut-capture',{on:true,id}).catch(error=>{notice(error.message,true);finish();});
 }
-const toggle=(id,on)=>`<input id="${id}" name="${id}" type="checkbox" class="t3-toggle" form="settings-form" ${on?'checked':''}>`;
+const toggle=(id,on)=>`<input id="${id}" data-setting="${id}" type="checkbox" class="t3-toggle" ${on?'checked':''}>`;
+// One queue: a new speech server is saved before the token typed after it.
+let saving=Promise.resolve();
+const queueSave=work=>saving=saving.then(work).catch(()=>{});
+// Dictations a shorter retention deletes at once.
+const expired=days=>state.history.filter(item=>days===0||Date.parse(item.createdAt)<Date.now()-days*86400000).length;
+function saveField(field){
+  const key=field.dataset.setting,undo=()=>{const saved=state.settings[key];if(field.type==='checkbox')field.checked=saved;else field.value=saved;};
+  const server=$('speechServer')?.value.trim(); // the server a token is typed for: main refuses it for any other
+  let value=field.type==='checkbox'?field.checked:key==='excludedApps'?field.value.split('\n').map(line=>line.trim()).filter(Boolean):field.value.trim();
+  if(key==='historyDays'){
+    // Blank or partial retention would become 0 days and prune history: refuse it before anything is saved.
+    if(!/^\d+$/.test(value)){undo();notice('History retention needs a whole number of days.',true);return;}
+    value=Number(value);
+  }
+  return queueSave(async()=>{
+    // Counted when its turn comes, from main's current history: a dictation that landed during earlier saves counts too.
+    if(key==='historyDays'){await refresh(false);const count=value<state.settings.historyDays?expired(value):0;
+      if(count&&!confirm(`Delete ${count} dictation${count===1?'':'s'} older than ${value} days now?`)){undo();return;}}
+    try{if(key==='speechToken'){if(!value)return;await call('speech-token',{token:value,server});}else await call('settings',{settings:{[key]:value}});}
+    // A refused choice goes back; refused text stays, marked, so it can be corrected.
+    catch(error){if(field.matches('select,[type=checkbox]'))undo();else field.setAttribute('aria-invalid','true');
+      if(key==='speechToken'&&field.value.trim()===value)field.value=''; // masked, so pasted again rather than corrected; never kept for a later address
+      throw error;}
+    field.removeAttribute('aria-invalid');if($('notice').classList.contains('error'))notice('');
+    if(key==='speechToken'){field.value='';notice('Speech server token saved.');}
+    await refresh(false);speechView();if(key==='language')drawModels();
+  });
+}
 // The route NutType uses now (main's routePlan, the same reading transcribe uses), as words.
 const ROUTE_NAME={cloud:'Cloud relay',server:'Your speech server',local:'This computer'};
 function routeText(r){
@@ -186,8 +245,8 @@ function routeText(r){
   return r.note?`This computer · ${r.note.replace(/\.$/,'').toLowerCase()}`:ROUTE_NAME.local;
 }
 const tokenHint=()=>state.speechTokenSet?'Saved for this server. Leave empty to keep.':'Paste the device token from that server.';
-// Token hint, Forget button and route row follow main in place: unsaved edits and the open Advanced section stay.
-function speechView(){if($('route-text'))$('route-text').textContent=routeText(state.route);if(!$('speech-token-hint'))return;$('speech-token-hint').textContent=tokenHint();$('speech-token-forget').innerHTML=state.speechTokenSet?button('Forget token','forget-speech-token'):'';}
+// Token hint, Forget button and route row follow main in place: text being typed and the open Advanced section stay.
+function speechView(){if($('route-text'))$('route-text').textContent=routeText(state.route);if(!$('speech-token-hint'))return;$('speech-token-hint').textContent=tokenHint();redraw($('speech-token-forget'),state.speechTokenSet?button('Forget token','forget-speech-token'):'');}
 // This computer's listener: off, loopback (own proxy, sconnect) or shared on the tailnet.
 const relayText=()=>state.share?.on?(state.share.listening?'Speech model on this computer, shared with your tailnet.':`Speech model on this computer. Sharing with your tailnet is waiting: ${state.share.error||'starting'}.`):state.relayRunning?`Speech model on this computer. Relay on loopback port ${state.settings.relayPort}.`:'Speech model on this computer. Relay off.';
 // Account row (Windows and Linux): built-in sconnect sign-in; only Windows links this computer too. Main pushes every state change.
@@ -237,7 +296,7 @@ async function chooseComputer(id){
   if(done)notice(`Transcribe with: ${routeText(state.route)}.`); // the route now in use, as the row shows it
 }
 function environmentView(){accountView();if(!$('relay-text'))return;$('relay-text').textContent=relayText();$('relay-badge').textContent=state.relayRunning?'Relay on':'Relay off';}
-// App updates: main owns the state; progress arrives as its own event so the Settings form is never rebuilt.
+// App updates: main owns the state; progress arrives as its own event so the Settings page is never rebuilt.
 function updateView(){
   const box=$('update-body'),u=state.update;if(!box||!u)return;
   const status=!u.enabled?'Updates install from inside NutType only in the released Windows and Linux apps.'
@@ -253,59 +312,48 @@ function updateView(){
   box.innerHTML=row(`NutType ${html(u.version)}`,`<span aria-live="polite">${status}</span>`,`<div class="toolbar">${controls}</div>`);
 }
 function settings(){
-  const s=state.settings;loadModels().catch(()=>{});drawMicrophones().catch(error=>notice(error.message,true));
-  const select=(id,options,value)=>`<select id="${id}" name="${id}" form="settings-form">${options.map(([v,l])=>`<option value="${html(v)}" ${v===value?'selected':''}>${html(l)}</option>`).join('')}</select>`;
-  const words=state.dictionary.length;
+  const s=state.settings,words=state.dictionary.length,chooser=state.sconnect?.available;
+  const select=(id,options,value)=>`<select id="${id}" data-setting="${id}">${options.map(([v,l])=>`<option value="${html(v)}" ${v===value?'selected':''}>${html(l)}</option>`).join('')}</select>`;
+  const shortcuts=[['dictationShortcut','Push to talk','Hold to talk. Double-tap to keep listening.'],['toggleShortcut','Hands-free toggle','Starts and stops hands-free dictation.'],['commandShortcut','Spoken edit command','Edit text by saying what to change.'],['polishShortcut','Polish selected text','Rewrite the selection with your style.'],['scratchpadShortcut','Scratchpad','Open the scratchpad.']];
   $('page').classList.add('settings-like');
-  $('page').innerHTML=`<form id="settings-form"></form>${section('Input',
-    row('Microphone','Voice input uses the first connected microphone in this list.','')+`<div class="t3-sub" id="mic-card"><div id="mic-list"><p class="muted">Loading microphones…</p></div></div>`+
-    row('Test microphone','Record ten seconds and play it back. The audio stays on this computer.',`<div class="toolbar">${button('Record test','mic-test','','class="primary"')}${button('Stop','mic-test-stop','','disabled')}${button('Play test','mic-test-play','','disabled')}${button('Cancel','mic-test-cancel','','disabled')}<meter id="mic-test-level" min="0" max="1" value="0" aria-label="Test input level"></meter></div>`)+`<p id="mic-test-state" class="t3-sub muted" aria-live="polite"></p>`+
-    row('Push to talk','Hold to talk. Double-tap to keep listening.',shortcutField('dictationShortcut',s.dictationShortcut),'dictationShortcut')+
-    row('Hands-free toggle','Starts and stops hands-free dictation.',shortcutField('toggleShortcut',s.toggleShortcut),'toggleShortcut')+
-    row('Spoken edit command','Edit text by saying what to change.',shortcutField('commandShortcut',s.commandShortcut),'commandShortcut')+
-    row('Polish selected text','Rewrite the selection with your style.',shortcutField('polishShortcut',s.polishShortcut),'polishShortcut')+
-    row('Scratchpad','Open the scratchpad.',shortcutField('scratchpadShortcut',s.scratchpadShortcut),'scratchpadShortcut')+
-    (state.floatingAvailable?row('Floating dictation button','A thin button on the right screen edge. Hover it to dictate, record a meeting or open the scratchpad. Takes effect at once.',`<input id="floatingButton" type="checkbox" class="t3-toggle" ${state.floatingButton?'checked':''}>`,'floatingButton'):'')+
-    (state.platform==='linux'?row('Desktop keyboard input','Needed on Linux to type into other apps.',button('Allow desktop keyboard input','linux-input')):''))}
-  ${section('Transcription',
-    row('Transcribe with',`Where your speech is turned into text.${state.sconnect?.available?' Choose one of your computers, or change it with the speech server below or the cloud relay in Environments.':' Change it with the speech server below or the cloud relay in Environments.'}`,`<span id="route-text" class="t3-value">${html(routeText(state.route))}</span>`,state.sconnect?.available?'transcribe-with':'')+
-    (state.sconnect?.available?`<div class="t3-sub toolbar"><select id="transcribe-with"></select>${button('Refresh list','transcribe-with-refresh','','id="transcribe-with-refresh"')}<small id="transcribe-with-note" aria-live="polite"></small></div>`:'')+
-    row('Dictation language','Use auto or a code such as en, zh, es, ja. Support depends on the model.',input('language',s.language),'language')+
-    row('Hardware','',select('backend',[['auto','Auto · GPU with CPU fallback'],['cpu','CPU'],['vulkan','Vulkan GPU']],s.backend),'backend')+
-    row('Models','Choose the speech model; it takes effect at once.','')+`<div class="t3-sub" id="models-card"><div id="models-body"><p class="muted">Loading models…</p></div></div>`+
+  $('page').innerHTML=`${section('Transcription',
+    row('Transcribe with',`Where your speech is turned into text. Now: <span id="route-text">${html(routeText(state.route))}</span>${chooser?'<span id="transcribe-with-note" class="note" aria-live="polite"></span>':'<span class="note">Change it with the speech server under Advanced, or the cloud relay in Environments.</span>'}`,chooser?`<select id="transcribe-with"></select>${button('↻','transcribe-with-refresh','','id="transcribe-with-refresh" class="icon" aria-label="Refresh list" title="Refresh list"')}`:'',chooser?'transcribe-with':'')+
+    row('Dictation language','<span id="language-note">Auto lets the model detect the language.</span>',select('language',[[s.language,s.language==='auto'?'Auto':languageName(s.language)]],s.language),'language')+
+    `<div id="models-body"><p class="t3-row muted">Loading models…</p></div>`+
     `<details class="t3-sub"><summary>Advanced</summary>`+
-      row('Loaded model','Load it now and see its languages and compute device.',`<div class="toolbar">${button('Load and inspect','load-model')}${button('Unload','unload-model')}</div>`)+`<div id="model-info" class="preview t3-sub">Select a model to inspect supported languages and active compute device.</div>`+
-      row('Speaker model GGUF','Optional Sortformer model. Detect speakers after meeting capture.',input('diarizationModelPath',s.diarizationModelPath)+button('Browse speaker model…','browse-speaker-model'),'diarizationModelPath')+
-      row('Speech server','A NutType relay on your private network, such as a bigger model on another machine. Public endpoints are rejected.',input('speechServer',s.speechServer,'url'),'speechServer')+
-      row('Speech server token',`<span id="speech-token-hint">${tokenHint()}</span>`,input('speechToken','','password')+`<span id="speech-token-forget">${state.speechTokenSet?button('Forget token','forget-speech-token'):''}</span>`,'speechToken')+
+      row('Hardware','Auto uses the GPU when there is one.',select('backend',[['auto','Auto'],['cpu','CPU'],['vulkan','Vulkan GPU']],s.backend),'backend')+
+      row('Model memory','<span id="model-info">Load the model now to see its languages and compute device.</span>',`${button('Load and inspect','load-model')}${button('Unload','unload-model')}`)+
+      row('Speech server','A NutType relay on your private network, such as a bigger model on another machine. Public endpoints are rejected.',input('speechServer',s.speechServer,'url','class="wide" placeholder="https://"'),'speechServer')+
+      row('Speech server token',`<span id="speech-token-hint">${tokenHint()}</span>`,`${input('speechToken','','password','autocomplete="off"')}<span id="speech-token-forget">${state.speechTokenSet?button('Forget token','forget-speech-token'):''}</span>`,'speechToken')+
+      row('Speaker model','Optional Sortformer GGUF. Detects who spoke after a meeting.',`${input('diarizationModelPath',s.diarizationModelPath,'text','placeholder="None"')}${button('Browse…','browse-speaker-model','','aria-label="Browse speaker model"')}`,'diarizationModelPath')+
     `</details>`)}
-  ${section('Dictionary',row('Your dictionary',`${words} ${words===1?'word':'words'}. Names and terms spelled your way.`,button('Open dictionary','go-dictionary')))}
-  ${section('Cleanup',
+  ${section('Microphone',
+    row('Microphone order','NutType uses the first connected microphone in this list.','')+`<div class="t3-sub" id="mic-list"><p class="muted">Loading microphones…</p></div>`+
+    row('Test microphone','<span id="mic-test-state" aria-live="polite">Record ten seconds and play it back. The audio stays on this computer.</span>',`<meter id="mic-test-level" min="0" max="1" value="0" aria-label="Test input level" hidden></meter>${button('Stop','mic-test-stop','','hidden')}${button('Play test','mic-test-play','','hidden')}${button('Cancel','mic-test-cancel','','hidden')}${button('Record test','mic-test')}`))}
+  ${section('Shortcuts',shortcuts.map(([id,title,desc])=>row(title,desc,shortcutField(id,s[id]),id)).join(''),'<p id="shortcut-help" class="hint">Click a shortcut, then press the new keys. Esc cancels.</p>')}
+  ${section('Vocabulary and cleanup',
+    row('Your dictionary',`${words} ${words===1?'word':'words'}. Names and terms spelled your way.`,button('Open dictionary','go-dictionary'))+
     row('Cleanup level and cloud cleanup','How much NutType edits, per kind of app.',`<button type="button" data-page="styles">Open Style</button>`)+
-    row('Local language model','For semantic cleanup, spoken edits, transforms and meeting summaries. OpenAI-compatible base URL on your own machine or private network, such as http://127.0.0.1:1234/v1. Public endpoints are rejected.',input('llmUrl',s.llmUrl,'url'),'llmUrl')+
-    row('Model ID','',input('llmModel',s.llmModel)+button('Find models','find-models'),'llmModel')+`<div id="llm-models" class="preview t3-sub"></div>`+
-    row('Apply after each dictation','',select('autoTransform',[['','Off'],...state.transforms.map(x=>[x.id,x.name])],s.autoTransform),'autoTransform'))}
-  ${section('Privacy',
+    row('Apply after each dictation','A transform that runs on every dictation.',select('autoTransform',[['','Off'],...state.transforms.map(x=>[x.id,x.name])],s.autoTransform),'autoTransform')+
+    row('Local language model','For cleanup, spoken edits, transforms and meeting summaries. An OpenAI-compatible URL on your own machine or private network. Public endpoints are rejected.',input('llmUrl',s.llmUrl,'url','class="wide" placeholder="http://127.0.0.1:1234/v1"'),'llmUrl')+
+    row('Model ID','<span id="llm-models">Find models asks the server above what it has loaded.</span>',`${input('llmModel',s.llmModel)}${button('Find models','find-models')}`,'llmModel'))}
+  ${section('General',
     row('Theme','',select('theme',[['system','System'],['light','Light'],['dark','Dark']],s.theme),'theme')+
-    row('History retention · days','0 disables history. Meeting notes stay until deleted.',input('historyDays',s.historyDays,'number'),'historyDays')+
-    row('Paste into target application','',toggle('autoPaste',s.autoPaste),'autoPaste')+
+    row('Start NutType when I sign in','',toggle('startup',s.startup),'startup',' id="startup-row"')+
+    row('Paste into target application','Off: the transcript waits in NutType until you paste it.',toggle('autoPaste',s.autoPaste),'autoPaste')+
+    (state.floatingAvailable?row('Show dictation bar at all times','A thin bar on the screen edge. Hover it to dictate, record a meeting or open the scratchpad. Drag it to the bottom, left or right edge. When off, it shows only while you dictate.',`<input id="floatingButton" type="checkbox" class="t3-toggle" ${state.floatingButton?'checked':''}>`,'floatingButton'):'')+
+    (state.platform==='linux'?row('Desktop keyboard input','Needed on Linux to type into other apps.',button('Allow desktop keyboard input','linux-input')):''))}
+  ${section('Privacy',
+    row('History retention · days','0 disables history. Meeting notes stay until deleted.',input('historyDays',s.historyDays,'number','class="short" min="0" step="1"'),'historyDays')+
+    row('Keep dictation audio for playback','',toggle('retainAudio',s.retainAudio),'retainAudio')+
     row('Use nearby text for formatting','',toggle('context',s.context),'context')+
     row('Learn spellings from corrections','Needs nearby text. Learns conservative spelling changes, never automatic replacements.',toggle('learnCorrections',s.learnCorrections),'learnCorrections')+
-    row('Keep dictation audio for playback','',toggle('retainAudio',s.retainAudio),'retainAudio')+
-    row('Start NutType when I sign in','',toggle('startup',s.startup),'startup',' id="startup-row"')+
-    row('Excluded apps','One per line. NutType refuses dictation in matching app names or window titles.',input('excludedApps',s.excludedApps.join('\n'),'textarea'),'excludedApps'))}
-  <div class="actions"><button type="submit" form="settings-form" class="primary">Save settings</button></div>
+    row('Excluded apps','One per line. NutType refuses dictation in matching app names or window titles.',input('excludedApps',s.excludedApps.join('\n'),'textarea','class="wide"'),'excludedApps'))}
   ${section('Updates',`<div id="update-body"></div>`)}
-  ${section('Data',row('Your data travels with you','Backups exclude device tokens and audio files.',`<div class="toolbar">${button('Export preferences','export')}${button('Export with notes/history','export-content')}${button('Restore backup','import')}</div>`))}`;
-  updateView();loadComputers();
+  ${section('Data',row('Your data travels with you','Backups exclude device tokens and audio files.',`${button('Export preferences','export')}${button('Export with notes/history','export-content')}${button('Restore backup','import')}`))}`;
+  loadModels().catch(()=>{});drawMicrophones().catch(error=>notice(error.message,true));updateView();loadComputers();
   if(state.loginNote){const note=document.createElement('small');note.className='warning';note.textContent=state.loginNote;$('startup-row').querySelector('.t3-row-text').append(note);}
   for(const field of document.querySelectorAll('[data-shortcut]')){field.onclick=()=>{if(!field.classList.contains('capturing')&&!field.saving)shortcutCapture(field);};field.onkeydown=event=>{if(!event.repeat&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&!event.shiftKey&&['Enter',' '].includes(event.key)&&!field.classList.contains('capturing')&&!field.saving){event.preventDefault();shortcutCapture(field);}};}
-  $('settings-form').onsubmit=async event=>{event.preventDefault();
-    // Blank or partial retention would become 0 days and prune history: refuse it before anything is saved.
-    if(!/^\d+$/.test($('historyDays').value.trim())){notice('History retention needs a whole number of days.',true);$('historyDays').focus();return;}const data=new FormData(event.currentTarget),next={},checks=['autoPaste','context','retainAudio','startup','learnCorrections'];for(const[key,value]of data){if(key==='historyDays')next[key]=Number(value);else if(key==='excludedApps')next[key]=value.split('\n').map(x=>x.trim()).filter(Boolean);else if(!checks.includes(key))next[key]=value;}for(const key of checks)next[key]=$(key).checked;const speechToken=next.speechToken;delete next.speechToken;await call('settings',{settings:next});if(speechToken)await call('speech-token',{token:speechToken});await refresh(false);
-    // In place, no redraw: unsaved edits elsewhere stay; a saved token never lingers for a later URL-only save.
-    if(speechToken)$('speechToken').value='';speechView();
-    notice('Settings saved.');};
 }
 // Microphones card. Main stores the order; this view reorders it and runs the in-memory test.
 // One owner for meeting Pause, Resume and Stop; buttons follow its phase.
@@ -321,9 +369,9 @@ async function drawMicrophones(focus){
   micInputs=devices.filter(device=>device.kind==='audioinput'&&device.deviceId!=='default');
   const order=state.microphones,first=order.indexOf(pickMicrophone(order,micInputs).entry);
   const present=entry=>entry.kind==='default'||micInputs.some(input=>input.deviceId===entry.id);
-  const rows=order.map((entry,index)=>{const name=html(micName(entry));return `<li class="row"><div class="row-text"><h3>${name}</h3><p>${index===first?'Expected first choice':present(entry)?'Connected':'Not connected'}</p></div><div class="toolbar">${button('Up','mic-up',String(index),`aria-label="Move ${name} up" ${index?'':'disabled'}`)}${button('Down','mic-down',String(index),`aria-label="Move ${name} down" ${index<order.length-1?'':'disabled'}`)}${entry.kind==='device'?button('Remove','mic-remove',String(index),`aria-label="Remove ${name}"`):''}</div></li>`;}).join('');
+  const rows=order.map((entry,index)=>{const name=html(micName(entry)),move=(to,sign,off)=>button(sign,`mic-${to}`,String(index),`class="icon" aria-label="Move ${name} ${to}" title="Move ${to}" ${off?'disabled':''}`);return `<li><span class="mic-name">${name}</span>${index===first?'<span class="badge ok">First connected</span>':present(entry)?'':'<span class="muted">Not connected</span>'}<div class="toolbar">${move('up','↑',!index)}${move('down','↓',index===order.length-1)}${entry.kind==='device'?button('×','mic-remove',String(index),`class="icon" aria-label="Remove ${name}" title="Remove"`):''}</div></li>`;}).join('');
   const addable=micInputs.filter(input=>!order.some(entry=>entry.id===input.deviceId));
-  $('mic-list').innerHTML=`<ol class="mic-order" aria-label="Microphone order">${rows}</ol>${addable.length?`<div class="toolbar"><select id="mic-add" aria-label="Connected microphone to add">${addable.map(input=>`<option value="${html(input.deviceId)}">${html(input.label||'Microphone')}</option>`).join('')}</select>${button('Add microphone','mic-add')}</div>`:'<p class="muted">Every connected microphone is in the list.</p>'}`;
+  $('mic-list').innerHTML=`<ol class="mic-order" aria-label="Microphone order">${rows}</ol>${addable.length?`<div class="toolbar model-tools"><select id="mic-add" aria-label="Connected microphone to add">${addable.map(input=>`<option value="${html(input.deviceId)}">${html(input.label||'Microphone')}</option>`).join('')}</select>${button('Add microphone','mic-add')}</div>`:''}`;
   if(focus){const at=`[data-id="${focus.index}"]`;(document.querySelector(`[data-action="${focus.action}"]${at}:not(:disabled)`)??document.querySelector(`[data-action^="mic-"]${at}:not(:disabled)`))?.focus();}
 }
 async function saveMicrophones(order,focus){state.microphones=await call('mic-priority',{order});await drawMicrophones(focus);}
@@ -337,9 +385,11 @@ function addMicrophone(){
   const order=[...state.microphones];order.splice(order.findIndex(entry=>entry.kind==='default'),0,{kind:'device',id:input.deviceId,label:input.label.slice(0,200)});
   return saveMicrophones(order);
 }
+// Shows only the buttons that do something now; focus moves on when its button goes away.
 function micTestView(mode,text){
-  if(!$('mic-test-state'))return;$('mic-test-state').textContent=text;if(mode!=='recording')$('mic-test-level').value=0;
-  for(const [action,on] of [['mic-test',mode!=='recording'],['mic-test-stop',mode==='recording'],['mic-test-play',mode==='done'&&!!micSample],['mic-test-cancel',mode==='recording'||mode==='playing']])document.querySelector(`[data-action="${action}"]`).disabled=!on;
+  if(!$('mic-test-state'))return;$('mic-test-state').textContent=text;$('mic-test-level').hidden=mode!=='recording';if(mode!=='recording')$('mic-test-level').value=0;
+  const active=document.activeElement?.dataset.action,controls=[['mic-test-stop',mode==='recording'],['mic-test-play',mode==='done'&&!!micSample],['mic-test-cancel',mode==='recording'||mode==='playing'],['mic-test',mode==='idle'||mode==='done']].map(([action,on])=>{const control=document.querySelector(`[data-action="${action}"]`);control.hidden=!on;return control;});
+  if(active?.startsWith('mic-test')&&controls.find(control=>control.dataset.action===active).hidden)controls.find(control=>!control.hidden)?.focus();
 }
 async function micTest(){
   if(phase()!=='idle'||meetingLive())throw new Error('Finish dictation or the meeting first.');
@@ -475,14 +525,14 @@ document.addEventListener('click',async event=>{
       case 'model-cancel':await call('model-cancel',{id});break;
       case 'model-use':{notice('Loading model…');await call('model-use',{id});await afterModelChange();notice('Model selected.');break;}
       case 'model-use-t3':notice('Copying and checking…');await call('model-use-existing',{id,path:'t3'});await afterModelChange();notice("Copied from T3 Code and checked.");break;
-      case 'model-use-existing':{const input=await ask('Paste the model file or folder path');if(input){notice('Copying and checking…');await call('model-use-existing',{id,path:input});await afterModelChange();notice('Model copied and checked.');}break;}
+      case 'model-use-existing':{const path=$('existing-model').value.trim();if(!path){$('existing-model').focus();break;}notice('Copying and checking…');const {copied}=await call('model-use-existing',{path});if($('existing-model'))$('existing-model').value='';await afterModelChange();notice(`${copied} copied and checked. Press Use model to dictate with it.`);break;}
       case 'model-remove':if(confirm('Delete this model file from this computer?')){await call('model-remove',{id});await afterModelChange();notice('Model deleted.');}break;
       case 'model-stop-using':{await call('model-stop-using',{});await afterModelChange();notice('No speech model selected.');break;}
       case 'open-license':event.preventDefault();await call('open-link',{url:control.getAttribute('href')});break;
       case 'browse-model':{const filename=await call('choose-model');if(filename){notice('Loading model…');await call('model-use-file',{path:filename});await afterModelChange();notice('Model selected.');}break;}
       case 'use-other-model':{const file=$('other-model').value;if(file){notice('Loading model…');await call('model-use-file',{path:file});await afterModelChange();notice('Model selected.');}break;}
-      case 'browse-speaker-model':{const filename=await call('choose-model');if(filename)$('diarizationModelPath').value=filename;break;}
-      case 'load-model':await call('settings',{settings:{backend:$('backend').value,language:$('language').value}});$('model-info').textContent='Loading local model…';{const info=await call('model-load');$('model-info').textContent=`${info.variant} · ${info.backend} · ${info.device}\nLanguages: ${info.capabilities.languages.join(', ')||'Model default'}`;}break;
+      case 'browse-speaker-model':{const filename=await call('choose-model');if(filename){$('diarizationModelPath').value=filename;await saveField($('diarizationModelPath'));}break;}
+      case 'load-model':await saving;$('model-info').textContent='Loading local model…';{const info=await call('model-load');$('model-info').textContent=`${info.variant} · ${info.backend} · ${info.device}. Languages: ${info.capabilities.languages.join(', ')||'Model default'}`;}break;
       case 'unload-model':await call('model-unload');$('model-info').textContent='Model unloaded from memory.';break;
       case 'mic-up':case 'mic-down':await moveMicrophone(action,Number(id));break;
       case 'mic-remove':await saveMicrophones(state.microphones.filter((_,index)=>index!==Number(id)));break;
@@ -491,10 +541,11 @@ document.addEventListener('click',async event=>{
       case 'mic-test-stop':finishMicTest();break;
       case 'mic-test-play':await micPlay();break;
       case 'mic-test-cancel':{cancelMicTest();micRun++;micTestView(micSample?'done':'idle',micSample?'Stopped.':'Test cancelled.');break;}
-      case 'find-models':{const models=await call('llm-models',{url:$('llmUrl').value});$('llm-models').textContent=models.join('\n')||'No models loaded.';if(models[0])$('llmModel').value=models[0];break;}
+      case 'find-models':{const url=$('llmUrl'),field=$('llmModel'),asked=url.value,models=await call('llm-models',{url:asked});if(!field.isConnected||url.value!==asked)break;
+        $('llm-models').textContent=models.length?`Loaded: ${models.join(', ')}`:'No models loaded.';if(models[0]&&!field.value.trim()){field.value=models[0];await saveField(field);}break;} // a chosen model ID is never replaced
       case 'sconnect-sign-in':case 'sconnect-cancel':case 'sconnect-sign-out':case 'sconnect-retry':case 'sconnect-open':await call(action);break;
       case 'transcribe-with-refresh':await loadComputers();break;
-      case 'forget-speech-token':await call('speech-token',{token:''});await refresh(false);speechView();notice('Speech server token removed.');break;
+      case 'forget-speech-token':await queueSave(async()=>{await call('speech-token',{token:''});await refresh(false);speechView();notice('Speech server token removed.');});break; // queued: a token save still running must not land after it
       case 'cloud-pair':notice('Finish sign-in in your browser if it opens…');await call('cloud-pair',{code:$('cloud-code').value});await refresh();notice('Cloud relay paired.');break;
       case 'cloud-sign-in':notice('Finish sign-in in your browser…');await call('cloud-sign-in');await refresh();notice('Signed in to cloud relay.');break;
       case 'cloud-select':await call('cloud-select',{selected:!state.cloud.selected});await refresh();break;
@@ -548,8 +599,6 @@ $('undo-rewrite').onclick=async()=>{try{
   if(result.destination==='draft'){practiceDraft=result.text;$('practice').value=practiceDraft;}else $('transform-result').textContent=result.text;
   notice('Original words restored.');
 }catch{}};
-// An invalid Settings field inside closed Advanced: open it so the browser can point at the field instead of refusing silently.
-document.addEventListener('invalid',event=>{const box=event.target.closest?.('details');if(box)box.open=true;},true);
 api.on('navigate',next=>navigate(next));api.on('error',message=>notice(message,true));
 api.on('changed',()=>refresh(!['scratchpad','settings','meetings','sharing','environments','transforms'].includes(page)).then(()=>{speechView();environmentView();if(!!state.sconnect?.signedIn!==computersSignedIn)loadComputers();else chooserView();if(page==='sharing'){shareCard();if(!state.pairAvailable&&pairView){pairView=null;pairCard();}else if(!pairView)pairCard();}updateView();if($('models-body'))return loadModels();}).catch(()=>{}));
 api.on('update-progress',({bytes})=>$('update-progress')?.setAttribute('value',bytes));
@@ -557,7 +606,7 @@ api.on('update-progress',({bytes})=>$('update-progress')?.setAttribute('value',b
 api.on('models-changed',()=>{if($('models-body'))loadModels().catch(()=>{});});
 api.on('model-progress',({id,bytes})=>{modelProgress[id]=bytes;const row=[...document.querySelectorAll('[data-model]')].find(node=>node.dataset.model===id);row?.querySelector('progress')?.setAttribute('value',bytes);});
 document.addEventListener('input',event=>{if(event.target.id==='model-search'){modelQuery=event.target.value;drawModelList();}});
-document.addEventListener('change',event=>{if(event.target.id==='transcribe-with')chooseComputer(event.target.value);if(event.target.id==='floatingButton')call('floating-button',{on:event.target.checked}).catch(()=>{});if(event.target.id==='model-language'){modelLanguage=event.target.value;drawModelList();}if(event.target.id==='model-sort'){modelSort=event.target.value;drawModelList();}});
+document.addEventListener('change',event=>{if(event.target.dataset.setting)saveField(event.target);if(event.target.id==='transcribe-with')chooseComputer(event.target.value);if(event.target.id==='floatingButton')call('floating-button',{on:event.target.checked}).catch(()=>{});if(event.target.id==='model-language'){modelLanguage=event.target.value;drawModelList();}if(event.target.id==='model-sort'){modelSort=event.target.value;drawModelList();}});
 api.on('level',level=>{$('level').value=level;document.body.style.setProperty('--level',level);});
 const applyStatus=value=>{document.body.dataset.phase=value.phase;document.querySelectorAll('[data-action="record-draft"]').forEach(control=>control.disabled=value.phase!=='idle');$('status').textContent=value.message;$('stop').hidden=!['recording','starting'].includes(value.phase);$('cancel').hidden=value.phase==='idle';$('record-top').disabled=value.phase!=='idle';$('paste-latest').disabled=value.phase!=='idle'||!state?.canPaste;$('undo-rewrite').disabled=value.phase!=='idle'||!state?.canUndo;};
 api.on('status',applyStatus);

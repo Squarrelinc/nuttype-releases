@@ -1,21 +1,52 @@
-body{margin:0;padding:10px;background:transparent;color:#EDEAE4;font:12px/1.35 "Segoe UI Variable Text","Segoe UI",system-ui,"Cantarell","Ubuntu",sans-serif}
+html,body{margin:0;height:100%;overflow:hidden;background:transparent}
+/* The bar hugs its screen edge, so it stays put while the window around it changes size. */
+body{display:flex;align-items:flex-end;justify-content:center;box-sizing:border-box;color:#EDEAE4;font:12px/1.35 "Segoe UI Variable Text","Segoe UI",system-ui,"Cantarell","Ubuntu",sans-serif;user-select:none}
+body[data-edge=left]{align-items:center;justify-content:flex-start}
+body[data-edge=right]{align-items:center;justify-content:flex-end}
 /* See-through: 80% of #1E1A16. Secondary text lightened so it keeps 4.5:1 even over a white window behind. */
-.bar{display:flex;align-items:center;gap:8px;padding:10px 10px 10px 16px;background:rgba(30,26,22,.8);border:1px solid #3A352F;border-radius:999px;box-shadow:0 8px 24px #0006}
-.dot{width:10px;height:10px;border-radius:50%;background:#F5C431;flex:none}
-body[data-phase=recording] .dot{background:#FF6B5B;box-shadow:0 0 0 4px #FF6B5B44;animation:pulse 1.2s ease-in-out infinite}
-body[data-phase=processing] .dot{background:#EDEAE4}
-@keyframes pulse{50%{box-shadow:0 0 0 1px #FF6B5B44}}
-@media (prefers-reduced-motion:reduce){*{animation:none!important}}
-strong{font-weight:650;font-size:13px}
-small{display:block;max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11.5px;color:#C4BEB5;margin-top:1px}
-meter{width:56px;height:6px;margin-left:auto;appearance:none;border:0;border-radius:3px;background:#3A352F}
-meter::-webkit-meter-bar{background:#3A352F;border:0;border-radius:3px;height:6px}
-meter::-webkit-meter-optimum-value,meter::-webkit-meter-suboptimum-value,meter::-webkit-meter-even-less-good-value{background:#F5C431;border-radius:3px}
-button{background:transparent;color:#EDEAE4;border:1px solid #4A443D;border-radius:999px;padding:7px 12px;font:inherit;font-weight:600;cursor:pointer}
-button:hover{background:#2B2622;border-color:#A39E96}
-button:disabled{opacity:.4;cursor:default;background:transparent}
+#bar{position:relative;isolation:isolate;box-sizing:border-box;margin:4px;padding:5px;background:rgba(30,26,22,.8);border:1px solid #4A443D;border-radius:999px;box-shadow:0 2px 4px #0006;cursor:grab;touch-action:none}
+body[data-moving] #bar,body[data-moving] #bar *{cursor:grabbing}
+/* The margin counts as the bar: the pointer that opened it from the screen edge stays on it. */
+#bar::after{content:"";position:absolute;inset:-5px;z-index:-1}
+/* At rest the hover target is the resting window's size (barSize) and only a thin pill shows. Both are fixed: the window
+   shrinks a moment later, and a pointer just outside must not open the bar again meanwhile. */
+body[data-mode=rest] #bar{position:fixed;bottom:0;left:calc(50% - 28px);width:56px;height:12px;margin:0;padding:0;background:none;border:0;box-shadow:none}
+body[data-mode=rest]:not([data-edge=bottom]) #bar{bottom:auto;left:0;top:calc(50% - 28px);width:12px;height:56px}
+body[data-mode=rest][data-edge=right] #bar{left:auto;right:0}
+body[data-mode=rest] #bar::after{content:none}
+body[data-mode=rest] #bar::before{content:"";position:absolute;bottom:3px;left:calc(50% - 24px);width:48px;height:6px;box-sizing:border-box;background:#1E1A16;border:1px solid #A39E96;border-radius:999px}
+body[data-mode=rest]:not([data-edge=bottom]) #bar::before{left:3px;bottom:auto;top:calc(50% - 24px);width:6px;height:48px}
+body[data-mode=rest][data-edge=right] #bar::before{left:auto;right:3px}
+body[data-mode=rest]:is([data-phase=recording],[data-phase=starting]) #bar::before{border-color:#FF6B5B}
+.tools,.live,.note{display:none}
+body[data-mode=open] .tools,body[data-mode=live] .live{display:flex;align-items:center;gap:6px}
+body:not([data-edge=bottom]) :is(.tools,.live){flex-direction:column}
+body[data-mode=note] .note{display:block}
+button{background:transparent;color:#EDEAE4;border:1px solid #4A443D;border-radius:999px;padding:5px 12px;font:inherit;font-weight:600;cursor:pointer}
+button:hover{background:#3A352F;border-color:#A39E96}
 button:focus-visible{outline:2px solid #6E9BFF;outline-offset:2px}
-#stop{background:#D23A2A;border-color:#D23A2A;color:#fff;width:32px;height:32px;padding:0;font-size:11px}
+.tools button,.live button{display:grid;place-items:center;flex:none;width:34px;height:34px;padding:0;background:#2B2622}
+.live button{width:28px;height:28px}
+.tools button:hover,.live button:hover{background:#3A352F}
+#stop,body:is([data-phase=recording],[data-phase=starting]) #dictate{background:#D23A2A;border-color:#D23A2A;color:#fff}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#meeting circle{fill:#FF6B5B;stroke:none}
+#stop rect{fill:currentColor;stroke:none}
+#wave{display:flex;align-items:center;justify-content:center;gap:4px;width:76px;height:28px}
+#wave i{width:4px;height:100%;border-radius:2px;background:#EDEAE4;transform:scaleY(.14);transition:transform 80ms linear}
+body:not([data-edge=bottom]) #wave{flex-direction:column;width:28px;height:76px}
+body:not([data-edge=bottom]) #wave i{width:100%;height:4px;transform:scaleX(.14)}
+body[data-mode=live]:not([data-phase=recording]) #wave{animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+body[data-mode=note] #bar{width:364px;background:rgba(30,26,22,.95);padding:10px 14px;border-radius:16px}
+strong{font-weight:650;font-size:13px}
+small{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;font-size:11.5px;color:#C4BEB5;margin-top:1px;overflow-wrap:anywhere}
+.actions{display:flex;justify-content:flex-end;gap:6px;margin-top:8px}
+.actions button:disabled{display:none}
 #copy{background:#F5C431;border-color:#F5C431;color:#1E1A16}
-#cancel,#open{width:32px;height:32px;padding:0;font-size:14px}
+#tip{position:fixed;padding:5px 9px;white-space:nowrap;background:#1E1A16;border:1px solid #3A352F;border-radius:8px;box-shadow:0 2px 4px #0006;bottom:56px;left:50%;transform:translateX(-50%)}
+body:not([data-edge=bottom]) #tip{bottom:auto;transform:translateY(-50%)}
+body[data-edge=left] #tip{left:58px}
+body[data-edge=right] #tip{left:auto;right:58px}
 [hidden]{display:none!important}

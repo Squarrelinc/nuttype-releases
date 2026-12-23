@@ -1,5 +1,6 @@
 // Runs the real src/main.mjs with Electron and the rewrite model stubbed: work that awaited before quit began
 // must not leave idle afterwards, or the second quit (after the sconnect connector stops) would be vetoed.
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { registerHooks } from 'node:module';
@@ -7,6 +8,7 @@ import { test } from 'node:test';
 import path from 'node:path';
 import { tmpDir } from './sconnect-testkit.mjs';
 import { kwinDock } from '../src/platform/kwin.mjs';
+import { barReport } from './kwin-fakes.mjs';
 
 test('rewrite that resumes after quit began stays refused: idle, Cancel allowed, second quit not vetoed', { timeout: 20_000 }, async t => {
   let quitEvents = 0, vetoes = 0, rewriteCalls = 0;
@@ -93,10 +95,12 @@ test('rewrite that resumes after quit began stays refused: idle, Cancel allowed,
   assert.equal(vetoes, 2, 'quit after the connector not vetoed');
 
   // KWin dock: while quit waits for the script unload, shortcuts and new work start nothing, then quit completes.
-  const unloading = Promise.withResolvers(), calls = [];
-  const kwin = kwinDock({ file: path.join(dir, 'kwin-dock.js'), pid: 1, bus: { name: ':1.2', addMethodHandler() {}, call: async message => {
+  const unloading = Promise.withResolvers(), calls = []; let onBus, script;
+  const kwin = kwinDock({ file: path.join(dir, 'kwin-dock.js'), pid: 1, bus: { name: ':1.2', addMethodHandler: fn => { onBus = fn; }, send() {}, call: async message => {
     if (message.member === 'GetNameOwner') return { body: [':1.1'] };
     calls.push(message.member);
+    if (message.member === 'loadScript') script = fs.readFileSync(message.body[0], 'utf8');
+    if (message.member === 'start') setImmediate(() => onBus(barReport(script, 'bottom', '0.5', { sender: ':1.1' })));
     if (message.member === 'unloadScript' && calls.length > 3) await unloading.promise;
     return { body: message.member === 'loadScript' ? [1] : [true] };
   } } });
@@ -114,7 +118,7 @@ test('rewrite that resumes after quit began stays refused: idle, Cancel allowed,
   await assert.rejects(main.invoke('record'), /NutType is quitting/);
   unloading.resolve();
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.deepEqual(calls, ['unloadScript', 'loadScript', 'run', 'unloadScript']);
+  assert.deepEqual(calls, ['unloadScript', 'loadScript', 'start', 'unloadScript']);
   assert.equal(quitEvents, 5);
   assert.equal(vetoes, 3, 'quit after the unload not vetoed');
 });

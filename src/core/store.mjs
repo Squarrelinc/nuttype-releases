@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { validatePriority } from './microphones.mjs';
+import { validAnchor } from '../platform/bar.mjs';
 
 export const defaults = () => ({
   version: 1,
@@ -16,6 +17,7 @@ export const defaults = () => ({
   },
   // Top level, not in settings: v0.1.15 refuses unknown settings, and a rollback must still read this file.
   floatingButton: true,
+  bar: { edge: 'bottom', at: 0.5 },
   dictionary: [], snippets: [], history: [], notes: [], meetings: [], calendar: [],
   transforms: [
     { id: 'polish', name: 'Polish', prompt: 'Improve clarity and grammar. Keep meaning, facts, names and tone. Return only rewritten text.' },
@@ -66,6 +68,7 @@ export function validateState(value) {
   const state = { ...base, ...value, settings: validateSettings(value.settings ?? {}, base.settings) };
   if (state.microphonePriority !== undefined) state.microphonePriority = validatePriority(state.microphonePriority);
   if (typeof state.floatingButton !== 'boolean') throw new Error('Invalid floatingButton.');
+  if (!validAnchor(state.bar)) throw new Error('Invalid bar position.');
   for (const key of ['dictionary', 'snippets', 'transforms', 'history', 'notes', 'meetings', 'calendar', 'devices']) {
     if (!Array.isArray(state[key]) || state[key].length > 50000) throw new Error(`Invalid ${key}.`);
     for (const entry of state[key]) {

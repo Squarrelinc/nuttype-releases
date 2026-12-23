@@ -5,10 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import * as handy from '@handy-computer/models';
 import { ModelStore, allowedUrl, unlinked } from '../src/core/models.mjs';
 import { Speech } from '../src/core/speech.mjs';
-import { generate } from '../ops/speech-catalog.mjs';
+import { generate, readLicense, replaced } from '../ops/speech-catalog.mjs';
 import { checkIdentity, loadChecked, identity } from '../src/core/model-identity.mjs';
 
 const BYTES = Buffer.from('nuttype test model '.repeat(4000));
@@ -135,6 +136,22 @@ test('managed folder: a linked data root or a linked speech-models folder disabl
   const linkedFolder = new ModelStore({ dataRoot: root, catalog: CATALOG, fetcher: fetcher({ [HF]: () => ok() }) });
   await assert.rejects(linkedFolder.download(ENTRY.id), /folder is a link/);
   assert.deepEqual(fs.readdirSync(elsewhere), []);
+});
+
+test('use existing without a row: the pasted file or folder names its model; links, strangers and installed models refused', async t => {
+  const source = temp(t), file = path.join(source, ENTRY.filename), s = store(t);
+  fs.writeFileSync(file, BYTES);
+  assert.equal(s.match(file).id, ENTRY.id); assert.equal(s.match(` ${source} `).id, ENTRY.id);
+  const link = path.join(temp(t), 'link-folder'); fs.symlinkSync(source, link, 'junction');
+  assert.throws(() => s.match(link), /not a link/);
+  assert.throws(() => s.match(path.join(source, 'gone.gguf')), /Nothing was found/);
+  assert.throws(() => s.match(''), /Paste a model/);
+  assert.throws(() => s.match(temp(t)), /No new model/);
+  // Two listed models of one size: the file name decides.
+  const twin = { ...ENTRY, id: 'handy-computer/twin-gguf', filename: 'twin.gguf' };
+  assert.equal(store(t, {}, { catalog: { models: [twin, ENTRY], roles: {} } }).match(file).id, ENTRY.id);
+  await s.useExisting(ENTRY.id, file);
+  assert.throws(() => s.match(file), /No new model/);
 });
 
 test('use existing: copies and checks; links refused; later source edits do not reach the copy; swapped source refused', async t => {
@@ -456,11 +473,46 @@ test('recovery from a damaged sole model: stop using, delete, download and use, 
 
 test('catalog generator: reviewed licenses by exact revision, Moonshine community exclusion, unsafe names refused', () => {
   const row = (id, extra = {}) => ({ id, name: id, description: '', repository: `handy-computer/${id}-gguf`, revision: 'b'.repeat(40), license: 'mit', family: 'whisper', languages: ['en'], capabilities: { streaming: false }, role: 'asr', quant: 'Q8_0', files: { Q8_0: { filename: `${id}.gguf`, size: 10, sha256: 'c'.repeat(64) } }, ...extra });
-  const data = models => ({ schema: 2, transcribeCpp: '0.4.0', models, results: {}, methodology: { waitWeight: 0.5, freeWaitSeconds: 3, maxLanguageErrorPercent: 20, overallMaxWaitSeconds: 5, fastCpuMaxWaitSeconds: 4, accurateMaxWaitSeconds: 10 } });
+  const data = models => ({ schema: 2, transcribeCpp: '0.4.0', models, results: {}, methodology: handy.catalog.methodology });
+  const versions = { sourceVersion: '0.5.0', engine: '0.6.0' };
   const review = (...rows) => Object.fromEntries(rows.map(([id, license, revision = 'b'.repeat(40)]) => [`handy-computer/${id}-gguf@${revision}`, { license, url: 'https://example.test' }]));
-  const { catalog, dropped } = generate(data([row('turbo', { license: 'apache-2.0' }), row('moonshine-base-zh', { family: 'moonshine' }), row('unreviewed'), row('stale'), row('nc'), row('odd', { family: 'unknown' })]), handy, review(['turbo', 'mit'], ['moonshine-base-zh', 'mit'], ['stale', 'mit', 'd'.repeat(40)], ['nc', 'cc-by-nc-4.0']));
+  const { catalog, dropped } = generate(data([row('turbo', { license: 'apache-2.0' }), row('moonshine-base-zh', { family: 'moonshine' }), row('unreviewed'), row('stale'), row('nc'), row('odd', { family: 'unknown' }), row('future', { minEngine: '0.7.0' })]), handy, review(['turbo', 'mit'], ['moonshine-base-zh', 'mit'], ['stale', 'mit', 'd'.repeat(40)], ['nc', 'cc-by-nc-4.0']), versions);
   assert.deepEqual(catalog.models.map(model => [model.id, model.license]), [['handy-computer/turbo-gguf', 'mit']]);
-  assert.deepEqual(dropped, ['unreviewed (not reviewed)', 'stale (not reviewed)', 'nc (cc-by-nc-4.0)']);
-  for (const filename of ['../x.gguf', 'con.gguf', '.hidden.gguf']) assert.throws(() => generate(data([row('bad', { files: { Q8_0: { filename, size: 10, sha256: 'c'.repeat(64) } } })]), handy, review(['bad', 'mit'])), /Invalid speech catalog metadata/);
-  assert.throws(() => generate(data([row('a', { files: { Q8_0: { filename: 'same.gguf', size: 10, sha256: 'c'.repeat(64) } } }), row('b', { files: { Q8_0: { filename: 'Same.gguf', size: 10, sha256: 'c'.repeat(64) } } })]), handy, review(['a', 'mit'], ['b', 'mit'])), /Duplicate/);
+  assert.deepEqual(dropped, ['unreviewed (not reviewed)', 'stale (not reviewed)', 'nc (cc-by-nc-4.0)', 'odd (unknown family unknown)', 'future (needs engine 0.7.0)']);
+  for (const filename of ['../x.gguf', 'con.gguf', '.hidden.gguf']) assert.throws(() => generate(data([row('bad', { files: { Q8_0: { filename, size: 10, sha256: 'c'.repeat(64) } } })]), handy, review(['bad', 'mit']), versions), /Invalid speech catalog metadata/);
+  assert.throws(() => generate(data([row('a', { files: { Q8_0: { filename: 'same.gguf', size: 10, sha256: 'c'.repeat(64) } } }), row('b', { files: { Q8_0: { filename: 'Same.gguf', size: 10, sha256: 'c'.repeat(64) } } })]), handy, review(['a', 'mit'], ['b', 'mit']), versions), /Duplicate/);
+});
+
+test('catalog badges: every pick is measured, Faster is quicker and More accurate has fewer errors than Recommended', () => {
+  const { models, roles } = createRequire(import.meta.url)('../src/core/speech-catalog.json');
+  const model = id => models.find(entry => entry.id === id);
+  assert.ok(roles.cpu.en.recommended && roles.accelerated.en.recommended);
+  for (const [tier, languages] of Object.entries(roles)) for (const [language, picks] of Object.entries(languages)) {
+    const wait = id => model(id).benchmark.secondsPer30s[tier], error = id => model(id).benchmark.accuracy[language].errorPercent;
+    if (picks.recommended) assert.ok(Number.isFinite(wait(picks.recommended)) && Number.isFinite(error(picks.recommended)));
+    if (picks.faster) assert.ok(wait(picks.faster) < wait(picks.recommended), `${tier} ${language}`);
+    if (picks.accurate) assert.ok(error(picks.accurate) < error(picks.recommended), `${tier} ${language}`);
+  }
+});
+
+test('catalog update: licence comes from the publisher card, never the GGUF label', async () => {
+  const model = { id: 'x', repository: 'handy-computer/x-gguf', revision: 'b'.repeat(40) };
+  const hub = cards => async url => { const card = cards[url.replace('https://huggingface.co/api/models/', '')]; return card ? Response.json({ cardData: card }) : new Response(null, { status: 404 }); };
+  const own = `${model.repository}/revision/${model.revision}`;
+  assert.deepEqual(await readLicense(model, hub({ [own]: { base_model: 'maker/x', license: 'mit' }, 'maker/x': { license: 'other', license_name: 'OpenMDW-1.1' } })), { license: 'openmdw-1.1', url: 'https://huggingface.co/maker/x' });
+  assert.deepEqual(await readLicense(model, hub({ [own]: { base_model: ['maker/x'], license: 'mit' }, 'maker/x': { license: 'cc-by-nc-4.0' } })), { license: 'cc-by-nc-4.0', url: 'https://huggingface.co/maker/x' });
+  for (const cards of [{ [own]: { license: 'mit' } }, { [own]: { base_model: ['maker/x', 'maker/y'] } }, { [own]: { base_model: model.repository }, [model.repository]: { license: 'mit' } }, { [own]: { base_model: 'Handy-Computer/x' }, 'Handy-Computer/x': { license: 'mit' } }, { [own]: { base_model: 'maker/x' }, 'maker/x': {} }, { [own]: { base_model: 'maker/x' } }]) await assert.rejects(readLicense(model, hub(cards)));
+});
+
+test('catalog update re-pins a file under the same name: the installed older file stays usable, a damaged one does not', async t => {
+  const installed = store(t), file = await installed.download(ENTRY.id);
+  const bytes = Buffer.from('new release bytes'), next = { ...ENTRY, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  const previous = {};
+  assert.equal(replaced([ENTRY], [next], previous), true); assert.deepEqual(previous, { [ENTRY.id]: [{ size: ENTRY.size, sha256: ENTRY.sha256 }] });
+  assert.equal(replaced([ENTRY], [next], previous), false); // already recorded
+  const updated = new ModelStore({ dataRoot: installed.dataRoot, catalog: { models: [{ ...next, previous: previous[ENTRY.id] }], roles: {} } });
+  assert.deepEqual([[...updated.installed()], updated.damaged().size], [[ENTRY.id], 0]);
+  assert.ok(await updated.verify(file));
+  const bad = Buffer.from(BYTES); bad[10] ^= 1; replace(file, bad);
+  await assert.rejects(updated.verify(file), /changed on disk/);
 });

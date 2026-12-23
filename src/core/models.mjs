@@ -30,6 +30,10 @@ export function allowedUrl(value) {
 
 export { unlinked };
 
+// A catalog update can pin new bytes under the same file name. Files an earlier NutType installed stay valid.
+const releases = model => [model, ...(model.previous ?? [])];
+const fits = (model, size) => releases(model).some(file => file.size === size);
+
 export class ModelStore {
   // onChecking: called when a full hash starts (status). onOpen and open: test hooks.
   constructor({ dataRoot, catalog = catalogFile, fetcher = fetch, t3Dir = T3_MODELS, onChecking, onOpen, open = fs.promises.open }) {
@@ -58,9 +62,9 @@ export class ModelStore {
   // Stale staging files from an earlier run.
   cleanup() { const dir = this.dir(); for (const name of fs.readdirSync(dir)) if (/^\..+\.part$/.test(name)) fs.rmSync(path.join(dir, name), { force: true }); }
 
-  installed() { return this.#present((stat, model) => stat.isFile() && stat.size === model.size); }
+  installed() { return this.#present((stat, model) => stat.isFile() && fits(model, stat.size)); }
   // A catalog file with the wrong size (or not a regular file): shown as Damaged so it can be deleted.
-  damaged() { return this.#present((stat, model) => !(stat.isFile() && stat.size === model.size)); }
+  damaged() { return this.#present((stat, model) => !(stat.isFile() && fits(model, stat.size))); }
   #present(test) {
     let dir; try { dir = this.dir(); } catch { return new Set(); }
     return new Set(this.models.filter(model => { try { return test(fs.lstatSync(path.join(dir, model.filename)), model); } catch { return false; } }).map(model => model.id));
@@ -132,6 +136,19 @@ export class ModelStore {
     } finally { this.downloading = null; }
   }
 
+  // The listed model a pasted file or folder holds, not installed yet; useExisting then checks its hash.
+  match(input) {
+    if (typeof input !== 'string' || !input.trim()) throw new Error('Paste a model file or folder path.');
+    const at = path.resolve(input.trim()), have = this.installed();
+    let top; try { top = fs.lstatSync(at); } catch { throw new Error('Nothing was found at that path.'); }
+    if (top.isSymbolicLink()) throw new Error('Choose the model file itself, not a link.');
+    // Two listed models can have one size: a file's own name decides first.
+    const named = entry => entry.filename === path.basename(at);
+    const found = [...this.models.filter(named), ...this.models.filter(entry => !named(entry))].find(entry => { if (have.has(entry.id)) return false; try { return !!findFile(at, entry); } catch { return false; } });
+    if (!found) throw new Error('No new model from this list was found there. For any other GGUF, use Browse.');
+    return found;
+  }
+
   // Copy a file already on this computer: a regular file (or one found in a folder without following links),
   // read through the handle that was checked, hashed from the staged bytes.
   async useExisting(id, input, { signal } = {}) {
@@ -163,7 +180,7 @@ export class ModelStore {
     if (!entry || !samePlace(path.dirname(file), dir)) throw new Error('Unknown file in the model folder.');
     const changed = () => new Error('Model file changed on disk. Download it again.');
     const now = fs.lstatSync(file);
-    if (!now.isFile() || now.size !== entry.size) throw changed();
+    if (!now.isFile() || !fits(entry, now.size)) throw changed();
     if (this.verified.get(path.resolve(file)) === identity(now)) return identity(now);
     // Hash through one checked handle, then confirm the path still names that same file (the worker opens it next).
     this.onChecking?.();
@@ -174,7 +191,8 @@ export class ModelStore {
       const hash = createHash('sha256');
       await pipeline(handle.createReadStream({ autoClose: false }), hash);
       this.afterHash?.(file); // test hook
-      if (hash.digest('hex') !== entry.sha256 || identity(fs.lstatSync(file)) !== identity(opened)) throw changed();
+      const digest = hash.digest('hex');
+      if (!releases(entry).some(file => file.size === now.size && file.sha256 === digest) || identity(fs.lstatSync(file)) !== identity(opened)) throw changed();
       this.verified.set(path.resolve(file), identity(opened));
       return identity(opened);
     } finally { await handle.close().catch(() => {}); }

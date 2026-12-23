@@ -14,7 +14,8 @@ import { processText } from './core/pipeline.mjs';
 import { collision, insights, isSensitive, saveNoteVersion, wordCount, spellingCorrection } from './core/text.mjs';
 import { rewrite, modelsAt, localEndpoint } from './core/llm.mjs';
 import { createDesktop } from './platform/desktop.mjs';
-import { kwinDock, DOCK_TITLE, BAR_TITLE } from './platform/kwin.mjs';
+import { kwinDock, BAR_TITLE, barMoving } from './platform/kwin.mjs';
+import { placeBar, snapBar, barSize } from './platform/bar.mjs';
 import { parseTranscript, parseCalendar, meetingEvidence, transcribeSpeakers } from './core/meeting.mjs';
 import { startRelay, createRelayServer, pairDevice, relayService, tokenHash } from './relay.mjs';
 import { QUIT_SAFE, createHost } from './sconnect/host.mjs';
@@ -30,12 +31,12 @@ import { CLOUD_FILE, parsePairingCode, checkStorage, readCloud, writeCloud, newP
 
 const root=path.dirname(fileURLToPath(import.meta.url));
 const appIcon=path.join(root,'icon.png');
-const renderer=path.join(root,'renderer/index.html'), overlayFile=path.join(root,'renderer/overlay.html'),floatingFile=path.join(root,'renderer/floating.html');
+const renderer=path.join(root,'renderer/index.html'), overlayFile=path.join(root,'renderer/overlay.html');
 const testMode=process.env.NUTTYPE_TEST==='1';
 if(process.env.NUTTYPE_DATA_DIR)app.setPath('userData',path.resolve(process.env.NUTTYPE_DATA_DIR));
 app.setName('NutType');app.setAppUserModelId('com.squarrel.nuttype');
 if(process.platform==='linux')app.setDesktopName('com.squarrel.nuttype.desktop');
-let hub,overlay,floating,kwin,tray,desktop,store,models,modelDownload,modelDownloadId,consent,relayHost,shareConsent,service,loginNote='';
+let hub,overlay,barDocks=false,kwin,tray,desktop,store,models,modelDownload,modelDownloadId,consent,relayHost,shareConsent,service,loginNote='';
 // Share with my devices runs the user's Tailscale CLI. Tests point it at a fake script run by NutType's own Node.
 const tailscaleRun=(()=>{
   if(testMode&&process.env.NUTTYPE_TEST_TAILSCALE)return runner({command:process.execPath,prefix:[process.env.NUTTYPE_TEST_TAILSCALE],env:{...process.env,ELECTRON_RUN_AS_NODE:'1'}});
@@ -65,11 +66,11 @@ let status={phase:'idle',message:'Ready when you are.'},recording,operation,meet
 let meetingWarned,sequence=0,lastDictation,lastTransform,pushStarted=0,pushHold,latching,latched,releaseTimer,stopPending=false,correctionTimer,dockHold;
 const dataRoot=()=>app.getPath('userData');
 const audioRoot=()=>path.join(dataRoot(),'audio');
-const send=(channel,data)=>{for(const window of [hub,overlay,floating])if(window&&!window.isDestroyed())window.webContents.send(channel,data);};
+const send=(channel,data)=>{for(const window of [hub,overlay])if(window&&!window.isDestroyed())window.webContents.send(channel,data);};
 // Quit waits for the connector: nothing may leave idle then, even work that awaited before starting (it would veto quit).
 // Quit holds for the sconnect connector or the KWin dock unload: start nothing new meanwhile.
 const quitting=()=>!!(sconnect?.quitting||kwin?.quitting||clipboardQuit);
-const setStatus=(phase,message)=>{if(phase!=='idle'&&(quitting()||updateQuitting))throw new Error('NutType is quitting.');status={phase,message};send('nuttype:status',status);};
+const setStatus=(phase,message)=>{if(phase!=='idle'&&(quitting()||updateQuitting))throw new Error('NutType is quitting.');status={phase,message};send('nuttype:status',{...status,raised});};
 const broadcast=()=>send('nuttype:changed',{});
 // One rule for a model file chosen by path: an existing regular file ending in .gguf (any case).
 const isModelFile=file=>file.toLowerCase().endsWith('.gguf')&&!!fs.statSync(file,{throwIfNoEntry:false})?.isFile();
@@ -135,23 +136,45 @@ const transcribe=(audio,vocabulary,signal,{meeting=false}={})=>{
   const cloud=cloudSelected(),st=meeting?{}:sconnectState(),pin=st.pin;
   return transcribeAudio({settings:store.state.settings,credential:speechCredential(),local:payload=>{const request=speech.request('transcribe',payload);if(!signal||signal.aborted)return request;ownSpeech++;let counted=true;const done=()=>{if(counted){counted=false;ownSpeech--;}};signal.addEventListener('abort',done,{once:true});return request.finally(()=>{signal.removeEventListener('abort',done);done();});},audio,vocabulary,signal,cloud:cloud?options=>cloudTranscribe({cloud,...options,onSignIn:cloudSignedOut}):undefined,sconnect:st.unreadable?unreadable:pin?{host:pin.label,transcribe:options=>sconnectClient.transcribe({...options,environmentId:pin.id})}:undefined});
 };
-function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,liveShortcuts:!!desktop?.liveBind,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),floatingAvailable:!!floating,loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?{...sconnect.status(),...sconnectState()}:null,route:{...(({kind,fallback,note,host})=>({kind,fallback,note,host}))(currentRoute()),unpinned:currentRoute('').kind},update:updater?.state(),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
+function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,liveShortcuts:!!desktop?.liveBind,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),floatingAvailable:barDocks,loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?{...sconnect.status(),...sconnectState()}:null,route:{...(({kind,fallback,note,host})=>({kind,fallback,note,host}))(currentRoute()),unpinned:currentRoute('').kind},update:updater?.state(),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
 function showHub(page){hub.show();hub.focus();if(page)hub.webContents.send('nuttype:navigate',page);}
-// Edge dock: a thin pill on the primary work area's right edge, the open stack while hovered.
-function placeFloating(open=false){if(!floating||floating.isDestroyed())return;const area=screen.getPrimaryDisplay().workArea,[width,height]=open?[240,140]:[6,48];floating.setBounds({x:area.x+area.width-width,y:Math.round(area.y+(area.height-height)/2),width,height});}
+// The dictation bar (one window, src/renderer/overlay.mjs): its page picks the mode, main sizes, places and shows it.
+// raised: a dictation or a message needs the bar, so it shows even with the resting pill switched off.
+let raised=false,barMode='rest',barDrag;
+const cursorArea=()=>screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+// The resting pill needs a place on an edge: not on Wayland without KWin, nor before NutType's KWin script runs.
+const barRests=()=>barDocks&&store.state.floatingButton&&(!kwin||kwin.loaded);
+function applyBar(){
+  if(!overlay||overlay.isDestroyed()||barDrag)return;
+  const [width,height]=barSize(barMode,store.state.bar.edge);overlay.setBounds(placeBar(cursorArea(),store.state.bar,width,height)); // Wayland takes the size; the KWin script places
+  if(!raised&&!barRests()){overlay.hide();return;}
+  if(!overlay.isVisible())overlay.showInactive();overlay.setAlwaysOnTop(true,'floating');
+}
+// While the bar is dragged it follows the cursor, held where the pointer went down (x, y in the window). Wayland windows
+// cannot move themselves: the title tells the KWin script.
+const dragPoint=()=>{const point=screen.getCursorScreenPoint();return {x:point.x-barDrag.x,y:point.y-barDrag.y};};
+function dragBar({x,y}){
+  if(![x,y].every(value=>Number.isInteger(value)&&value>=0&&value<=400))throw new Error('Invalid request.');
+  if(!barDocks)return;
+  if(!barDrag){barDrag={x,y};if(kwin)overlay.setTitle(barMoving(x,y));}
+  if(!kwin){const at=dragPoint();overlay.setPosition(at.x,at.y);}
+}
+function dropBar(){
+  if(!barDrag)return;const {x,y}=dragPoint();barDrag=undefined;if(kwin){overlay.setTitle(BAR_TITLE);return;}
+  const {width,height}=overlay.getBounds();moveBar(snapBar(cursorArea(),x+width/2,y+height/2));
+}
+function moveBar(anchor){if(anchor.edge!==store.state.bar.edge||anchor.at!==store.state.bar.at)store.update(s=>{s.bar=anchor;});applyBar();broadcast();}
 // A dock release stops only the recording its press started: a cancel or any new start changes sequence.
 // shortcut() reaches startRecording's ++sequence synchronously, so press reads its id at once.
 // A dock release stops its own recording directly: the keyboard path would arm the double-tap timer.
 function releaseDock(){const id=dockHold;dockHold=undefined;if(id!==undefined&&id===sequence)stopRecording();}
-const showFloating=()=>{placeFloating();floating.showInactive();floating.setAlwaysOnTop(true,'floating');};
-// KDE Wayland: the dock shows only once the KWin script runs (unplaced it would sit mid-screen). The script also places
-// the controls bar and reports the active window, so it stays loaded from start to quit, button on or off.
+// KDE Wayland: the pill rests only once the KWin script runs (unplaced it would sit mid-screen). The script also reports
+// the active window, so it stays loaded from start to quit, pill on or off.
 function applyFloating(){
-  if(!floating||floating.isDestroyed())return;if(!store.state.floatingButton){floating.hide();return;}
-  if(!kwin){showFloating();return;}
-  kwin.set(true).then(()=>{if(store.state.floatingButton&&!floating.isDestroyed())showFloating();},error=>{floating.hide();send('nuttype:error',`Floating button needs KWin scripting: ${error.message}`);});
+  applyBar();if(!kwin||!store.state.floatingButton)return;
+  kwin.set(true).then(applyBar,error=>send('nuttype:error',`Dictation bar needs KWin scripting: ${error.message}`));
 }
-function showOverlay(){if(overlay&&!overlay.isDestroyed()){overlay.showInactive();overlay.setAlwaysOnTop(true,'floating');}}
+function raiseBar(){raised=true;send('nuttype:status',{...status,raised});}
 // One action at a time owns status, the controls bar and Cancel: a recording once it finishes, a rewrite, a manual Paste
 // or an Undo. own() refuses while anything is busy and keeps status busy, so Cancel and Escape reach the action. Cancel
 // aborts the owner and clears it. An action writes status, bar and results only while owns() holds.
@@ -160,7 +183,7 @@ const owns=controller=>!!controller&&operation===controller;
 // Manual Paste or Undo as the owner: work(signal) returns the status to show after, or throws (its message shows).
 async function ownedPaste(message,work){
   const controller=own('pasting',message);let after='Ready.';
-  try{after=await work(controller.signal);}catch(error){after=error.message;throw error;}
+  try{after=await work(controller.signal);if(owns(controller))raised=false;}catch(error){after=error.message;throw error;}
   finally{if(owns(controller)){operation=undefined;setStatus('idle',after);}}
 }
 function audioPath(name){if(typeof name!=='string'||!/^[-a-zA-Z0-9_.]+\.(wav|f32)$/.test(name))throw new Error('Invalid recording reference.');return path.join(audioRoot(),name);}
@@ -186,7 +209,7 @@ function clipboardTurn(work){let tail;clipboardPending++;const run=clipboardChai
 // Rejects once signal aborts: Cancel never waits on a stalled clipboard check.
 function cancelled(signal){return new Promise((_,reject)=>{const stop=()=>reject(new Error('Cancelled.'));if(signal?.aborted)stop();else signal?.addEventListener('abort',stop,{once:true});});}
 // A clipboard cleanup failure is shown whoever owns the status now; when nothing does, on the controls bar too.
-function clipboardTrouble(message){send('nuttype:error',message);if(status.phase==='idle'){setStatus('idle',message);showOverlay();}}
+function clipboardTrouble(message){send('nuttype:error',message);if(status.phase==='idle'){raised=true;setStatus('idle',message);}}
 // The paste clipboard: Electron's. KDE Wayland types instead (desktop.types), so it has none.
 const electronClipboard={
   save:async()=>Promise.all((await clipboard.read()).map(async item=>new ClipboardItem(Object.fromEntries(await Promise.all(item.types.map(async type=>[type,await item.getType(type)])))))),
@@ -269,24 +292,24 @@ async function startRecording({destination='external',mode='dictation'}={}){
   if(context.password){setStatus('idle','Sensitive field excluded.');throw new Error('Recording is disabled in this sensitive field.');}
   if(mode==='command'&&!context.selection && !(lastDictation&&Date.now()-lastDictation.at<60000)){setStatus('idle','Select text before using Command mode.');throw new Error('Select text to rewrite, or dictate first.');}
   recording={id,destination,mode,context,startedAt:Date.now()};
-  showOverlay();hub.webContents.send('nuttype:capture',{action:'start',id,mode,destination,microphones:priorityOf(store.state)});
+  raiseBar();hub.webContents.send('nuttype:capture',{action:'start',id,mode,destination,microphones:priorityOf(store.state)});
   // Capture start can be lost (hub reloading) or mic can hang: never sit in starting forever.
   setTimeout(()=>{if(recording?.id===id&&status.phase==='starting')dropCapture('Microphone did not start. Try again.');},10000);
 }
 // Drop a dictation whose audio never reached main. Unlike cancel(), leaves shared speech work (relay) and any meeting capture alone.
-function dropCapture(message){const id=recording?.id;++sequence;clearTimeout(releaseTimer);stopPending=false;recording=undefined;hub?.webContents.send('nuttype:capture',{action:'cancel',id});overlay?.hide();setStatus('idle',message);}
+function dropCapture(message){const id=recording?.id;++sequence;clearTimeout(releaseTimer);stopPending=false;recording=undefined;hub?.webContents.send('nuttype:capture',{action:'cancel',id});raised=false;setStatus('idle',message);}
 
 function stopRecording(){if(status.phase==='starting'){stopPending=true;return;}if(recording&&status.phase==='recording'){setStatus('processing','Finishing recording…');hub.webContents.send('nuttype:capture',{action:'stop',id:recording.id});}}
 // Speech work stops only while one of NutType's own transcriptions runs on it (ownSpeech), whatever the phase.
 async function cancel(){if(meeting){send('nuttype:error','Use Stop meeting to save recording before leaving.');return;}const ownWork=ownSpeech>0; // read before the abort below uncounts it
-++sequence;clearTimeout(releaseTimer);stopPending=false;recording=undefined;operation?.abort();operation=undefined;hub?.webContents.send('nuttype:capture',{action:'cancel'});if(ownWork)await speech.cancel();setStatus('idle','Cancelled.');overlay?.hide();}
+++sequence;clearTimeout(releaseTimer);stopPending=false;recording=undefined;operation?.abort();operation=undefined;hub?.webContents.send('nuttype:capture',{action:'cancel'});if(ownWork)await speech.cancel();raised=false;setStatus('idle','Cancelled.');}
 
 async function finishRecording(payload){
   if(!recording||payload.id!==recording.id)return {cancelled:true};
   const current=recording;
   if(payload.error){recording=undefined;setStatus('idle',payload.error);return {error:payload.error};}
   const audio=validateAudio(payload.audio);
-  if(audio.silent){recording=undefined;setStatus('idle','No speech detected.');overlay.hide();return {text:''};}
+  if(audio.silent){recording=undefined;raised=false;setStatus('idle','No speech detected.');return {text:''};}
   const recoveryFile=persistAudio(audio.samples,'f32');
   const controller=new AbortController();operation=controller;
   try{
@@ -317,7 +340,7 @@ async function finishRecording(payload){
     // Cancelled before any paste: Cancel already reported; the transcript stays in history, nothing else changes.
     if(!destination&&!owns(controller)){broadcast();return {cancelled:true};}
     removeAudio(recoveryFile);prune();broadcast();
-    if(owns(controller)){setStatus('idle',warning||'Words ready.');if(warning){showOverlay();send('nuttype:result',{...result,warning});}else overlay.hide();}
+    if(owns(controller)){raised=!!warning;setStatus('idle',warning||'Words ready.');if(warning)send('nuttype:result',{...result,warning});}
     return {...result,warning};
   }catch(error){
     if(owns(controller)){setStatus('idle',`${error.message} Recording saved for recovery.`);send('nuttype:result',{warning:error.message,recoveryFile});}
@@ -334,7 +357,7 @@ async function transformSelected(id,explicitText){
     const text=explicitText??(context.selection||(lastDictation&&Date.now()-lastDictation.at<60000?lastDictation.text:''));
     if(!text)throw new Error('Select text to rewrite first.');
     if(signal.aborted)throw new Error('Cancelled.');
-    showOverlay();
+    raiseBar();
     const result=await rewrite(text,transform.prompt,store.state.settings,{signal});
     if(!owns(controller))throw new Error('Cancelled.');
     lastTransform=undefined;
@@ -345,7 +368,7 @@ async function transformSelected(id,explicitText){
     else done('transform');
     message=note||'Rewrite ready.';hide=!note;return {text:result,original:text};
   }catch(error){message=error.message;throw error;}
-  finally{if(owns(controller)){operation=undefined;setStatus('idle',message);if(hide)overlay.hide();}broadcast();}
+  finally{if(owns(controller)){operation=undefined;if(hide)raised=false;setStatus('idle',message);}broadcast();}
 }
 
 // A quick push-to-talk release stops after 250 ms (a second press latches hands-free); that stop is for its own recording only.
@@ -461,6 +484,7 @@ async function invoke(action,input={}){
       if(token===''){fs.rmSync(tokenFile(),{force:true});broadcast();return publicState();}
       if(typeof token!=='string'||!/^[A-Za-z0-9_-]{32,200}$/.test(token))throw new Error('Pairing token must be 32 to 200 letters, digits, - or _.');
       const origin=originOf(store.state.settings.speechServer);if(!origin)throw new Error('Save a speech server URL first.');
+      if(input.server!==undefined&&originOf(input.server)!==origin)throw new Error('This token was not saved. Correct the speech server address, then paste the token again.');
       fs.writeFileSync(tokenFile(),JSON.stringify({origin,token}),{mode:0o600});broadcast();return publicState();
     }
     case 'cloud-pair':{
@@ -514,8 +538,8 @@ async function invoke(action,input={}){
       try{await new Promise((resolve,reject)=>{const child=spawn(next.command,next.args,next.options);child.once('spawn',()=>{child.unref();resolve();});child.once('error',reject);});}
       catch(error){updateQuitting=false;service.release();throw new Error(`The update helper could not start (${error.message}).`);}
       app.isQuitting=true;app.quit();return true;}
-    case 'floating':{
-      const acts={expand:()=>placeFloating(true),collapse:()=>placeFloating(),toggle:()=>shortcut('toggle',true),press:()=>{if(status.phase!=='idle')return; // a dock hold only starts a new recording, never latches one in progress hands-free
+    case 'bar':{
+      const acts={size:()=>{if(!barSize(input.mode,'bottom'))throw new Error('Invalid request.');barMode=input.mode;applyBar();},drag:()=>dragBar(input),drop:dropBar,dismiss:()=>{if(status.phase==='idle'){raised=false;setStatus('idle',status.message);}},toggle:()=>shortcut('toggle',true),press:()=>{if(status.phase!=='idle')return; // a dock hold only starts a new recording, never latches one in progress hands-free
 const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequence:undefined;},release:releaseDock};
       if(!Object.hasOwn(acts,input.act))throw new Error('Invalid request.');acts[input.act]();return true;
     }
@@ -544,7 +568,8 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
       // from their row.
       if(models.managed(file))throw new Error("This model is in NutType's model folder: use its row in the list.");
       await models.select(file,{speech,store});broadcast();return modelsState();}
-    case 'model-use-existing':{const entry=models.entry(input.id);await models.useExisting(entry.id,input.path==='t3'?path.join(models.t3Dir,entry.filename):input.path);broadcast();return modelsState();}
+    // No id: a pasted file or folder names the listed model itself.
+    case 'model-use-existing':{const entry=input.id===undefined?models.match(input.path):models.entry(input.id);await models.useExisting(entry.id,input.path==='t3'?path.join(models.t3Dir,entry.filename):input.path);broadcast();return {...modelsState(),copied:entry.name};}
     case 'model-remove':await models.remove(models.entry(input.id).id,{speech,settings:()=>store.state.settings});broadcast();return modelsState();
     case 'model-stop-using':store.update(s=>{s.settings[input.role==='speaker'?'diarizationModelPath':'modelPath']='';});broadcast();return modelsState();
     case 'backends':return speech.request('devices');
@@ -586,7 +611,7 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
     case 'native-controls':{
       if(status.phase!=='idle'||meeting)throw new Error('Finish active recording or processing first.');
       if(input.undo?!lastTransform:!lastDictation)throw new Error(input.undo?'No rewrite to undo.':'No recent dictation.');
-      if(lastDictation)send('nuttype:result',{text:lastDictation.text});hub.hide();showOverlay();setStatus('idle',input.undo?'Select rewritten text, then click Undo.':'Focus your writing field, then click Paste.');return true;
+      if(lastDictation)send('nuttype:result',{text:lastDictation.text});hub.hide();raised=true;setStatus('idle',input.undo?'Select rewritten text, then click Undo.':'Focus your writing field, then click Paste.');return true;
     }
     case 'paste-last':{if(!lastDictation)throw new Error('No recent dictation.');if(meeting)throw new Error('Finish active recording or processing first.');
       const {text}=lastDictation;
@@ -641,11 +666,11 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
       const filename=result.filePaths[0];if(fs.statSync(filename).size>32_000_000)throw new Error('Import exceeds 32 MB.');
       const imported=validateState(JSON.parse(fs.readFileSync(filename,'utf8')));imported.devices=[];imported.settings.relayEnabled=false;
       for(const item of [...imported.history,...imported.meetings]){delete item.audioFile;delete item.audioFiles;delete item.audioChunks;}
-      // Microphones belong to this installation: keep the local order.
+      // Microphones and the bar's place belong to this installation: keep the local ones.
       delete imported.microphonePriority;imported.settings.microphone=store.state.settings.microphone;if(store.state.microphonePriority)imported.microphonePriority=store.state.microphonePriority;
       const answer=await dialog.showMessageBox(hub,{type:'question',buttons:['Cancel','Replace app data'],defaultId:0,cancelId:0,message:'Replace NutType data with this backup?',detail:'Current data remains in local backup. Device pairings are not imported.'});if(answer.response!==1)return false;
       if(meeting)throw new Error('Stop the meeting before replacing app data.');
-      await relayHost.replaceData(()=>store.save(imported));applyFloating();
+      await relayHost.replaceData(()=>{imported.bar=store.state.bar;store.save(imported);});applyFloating();
       broadcast();return publicState();
     }
     case 'clear-history':{const files=store.state.history.map(x=>x.audioFile);store.update(s=>{s.history=[];});store.redactBackup();for(const name of files)removeAudio(name);broadcast();return true;}
@@ -717,19 +742,18 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
 function createWindows(){
   const webPreferences={preload:path.join(root,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,backgroundThrottling:false};
   hub=new BrowserWindow({width:1180,height:820,minWidth:920,minHeight:640,title:'NutType',icon:appIcon,backgroundColor:'#f7f8f9',show:!testMode&&!startHidden,webPreferences});
-  // The KWin script matches this title (overlay.html carries the same).
-  overlay=new BrowserWindow({title:BAR_TITLE,width:680,height:112,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,webPreferences});
-  overlay.setPosition(Math.round((requireScreen().width-680)/2),requireScreen().height-160);
-  // Wayland clients cannot place or raise windows: no dock there (forced X11 and headless runs keep it), except on KDE,
-  // where a KWin script places it and the controls bar (src/platform/kwin.mjs), loaded now. Plasma 5 lacks the KWin 6
-  // script API: no dock there either.
+  // Never focusable: the app the user types in keeps focus, so dictation lands there. The KWin script matches this title
+  // (overlay.html carries the same).
+  overlay=new BrowserWindow({title:BAR_TITLE,width:56,height:12,resizable:false,hasShadow:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,webPreferences});
+  // Wayland clients cannot place or raise windows: no resting pill there (forced X11 and headless runs keep it),
+  // except on KDE, where a KWin script places the bar (src/platform/kwin.mjs), loaded now. Plasma 5 lacks the KWin 6
+  // script API: no pill there either.
   const wayland=process.platform==='linux'&&!['x11','headless'].includes(app.commandLine.getSwitchValue('ozone-platform'))&&(process.env.XDG_SESSION_TYPE==='wayland'||!!process.env.WAYLAND_DISPLAY);
-  if(wayland&&kdeWayland()&&Number(process.env.KDE_SESSION_VERSION)>=6){kwin=kwinDock({file:path.join(dataRoot(),'kwin-dock.js')});kwin.set(true).catch(error=>send('nuttype:error',`KWin scripting unavailable: ${error.message}`));}
-  // Never focusable: the app the user types in keeps focus, so dictation pastes there. The KWin script matches this title.
-  if(!wayland||kwin)floating=new BrowserWindow({title:DOCK_TITLE,width:6,height:48,resizable:false,frame:false,transparent:true,alwaysOnTop:true,show:false,focusable:false,skipTaskbar:true,hasShadow:false,webPreferences});
-  for(const win of [hub,overlay,floating].filter(Boolean)){
+  if(wayland&&kdeWayland()&&Number(process.env.KDE_SESSION_VERSION)>=6){kwin=kwinDock({file:path.join(dataRoot(),'kwin-dock.js'),anchor:()=>store.state.bar,onMoved:moveBar});kwin.set(true).catch(error=>send('nuttype:error',`KWin scripting unavailable: ${error.message}`));}
+  barDocks=!wayland||!!kwin;
+  for(const win of [hub,overlay]){
     win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
-    win.webContents.on('will-navigate',(event,url)=>{if(![pathToFileURL(renderer).href,pathToFileURL(overlayFile).href,pathToFileURL(floatingFile).href].includes(url))event.preventDefault();});
+    win.webContents.on('will-navigate',(event,url)=>{if(![pathToFileURL(renderer).href,pathToFileURL(overlayFile).href].includes(url))event.preventDefault();});
   }
   hub.on('close',event=>{if(!app.isQuitting){event.preventDefault();hub.hide();}});
   // A hidden hub keeps no microphone test or playback.
@@ -739,13 +763,14 @@ function createWindows(){
   // Dictation capture lives in the hub page. Reload or crash before its audio arrives loses it: cancel, never wait.
   const lostCapture=()=>{if(recording&&!operation)dropCapture('Cancelled.');};
   hub.webContents.on('did-start-navigation',details=>{if(details.isMainFrame&&!details.isSameDocument)lostCapture();});hub.webContents.on('render-process-gone',lostCapture);
-  // A dock renderer that dies mid-hold can never send its release: main releases it.
-  for(const event of ['render-process-gone','destroyed'])floating?.webContents.on(event,releaseDock);
-  hub.loadFile(renderer);overlay.loadFile(overlayFile);floating?.loadFile(floatingFile);applyFloating();
-  for(const event of ['display-added','display-removed','display-metrics-changed'])screen.on(event,()=>placeFloating());
+  // A bar page that dies mid-hold or mid-drag can never end it: main does.
+  overlay.webContents.on('render-process-gone',()=>{releaseDock();dropBar();});overlay.webContents.on('destroyed',releaseDock);
+  hub.loadFile(renderer);overlay.loadFile(overlayFile);applyFloating();
+  for(const event of ['display-added','display-removed','display-metrics-changed'])screen.on(event,applyBar);
+  // The bar follows the cursor to another screen. KDE: the KWin script does it.
+  let barScreen;if(!wayland)setInterval(()=>{const {id}=screen.getDisplayNearestPoint(screen.getCursorScreenPoint());if(id!==barScreen){barScreen=id;applyBar();}},500);
 }
 import { screen } from 'electron';
-function requireScreen(){return screen.getPrimaryDisplay().workAreaSize;}
 
 if(!app.requestSingleInstanceLock()){app.quit();}
 else{
@@ -784,7 +809,7 @@ else{
     },{useSystemPicker:true});
     createWindows();
     ipcMain.handle('nuttype:invoke',async(event,action,input)=>{
-      const valid=[pathToFileURL(renderer).href,pathToFileURL(overlayFile).href,pathToFileURL(floatingFile).href];
+      const valid=[pathToFileURL(renderer).href,pathToFileURL(overlayFile).href];
       if(!valid.includes(event.senderFrame?.url)||event.senderFrame!==event.sender.mainFrame)throw new Error('Untrusted caller.');
       // Once an update is restarting, no new meeting or model work starts; until then the update waits for it.
       if(updateQuitting&&(AI_WORK.has(action)||action==='meeting-create'||action==='model-download'))throw new Error('NutType is restarting to update.');

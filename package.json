@@ -8,7 +8,7 @@
   "desktopName": "com.squarrel.nuttype.desktop",
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test --test-timeout=600000 test/*.test.mjs",
     "test:desktop": "node test/desktop.mjs",
     "test:speech": "node test/speech.mjs",
     "package": "electron-builder --dir",
@@ -17,10 +17,10 @@
   },
   "dependencies": {
     "dbus-next": "0.10.2",
-    "transcribe-cpp": "0.4.2"
+    "transcribe-cpp": "0.6.0"
   },
   "devDependencies": {
-    "@handy-computer/models": "0.2.3",
+    "@handy-computer/models": "0.5.0",
     "@playwright/test": "1.65.1",
     "electron": "45.3.3",
     "electron-builder": "26.18.0"

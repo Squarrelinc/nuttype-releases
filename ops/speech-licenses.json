@@ -290,5 +290,29 @@
  "handy-computer/whisper-tiny.en-gguf@becb8bcb804405dc97b380a523d9975888820986": {
   "license": "mit",
   "url": "https://huggingface.co/openai/whisper-tiny.en"
+ },
+ "handy-computer/cohere-transcribe-2.0-gguf@c5ee570b152bafdede71a08da15a10526d889209": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+ },
+ "handy-computer/cohere-transcribe-2.0-nano-gguf@e964315c3683c5c767418452ccce0819f455ac11": {
+  "license": "apache-2.0",
+  "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano"
+ },
+ "handy-computer/whisper-large-v3-turbo-gguf@18ada752005f5fddef499256f9a458d0b37a203a": {
+  "license": "mit",
+  "url": "https://huggingface.co/openai/whisper-large-v3-turbo"
+ },
+ "handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf@900498822f139362454a97a487a9e9778ca57b01": {
+  "license": "mit",
+  "url": "https://huggingface.co/ai-sage/GigaAM-Multilingual-v2"
+ },
+ "handy-computer/gigaam-v4-e2e-rnnt-gguf@442d9ac7b0e71f6db48ad8021600a51bf48509c8": {
+  "license": "mit",
+  "url": "https://huggingface.co/ai-sage/GigaAM-v4"
+ },
+ "handy-computer/nemotron-labs-unified-asr-0.6b-gguf@b4e9896606dea32ab54d35ad8751e54864fb1af2": {
+  "license": "openmdw-1.1",
+  "url": "https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b"
  }
 }

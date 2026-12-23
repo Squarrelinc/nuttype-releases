@@ -5,66 +5,71 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import dbus from 'dbus-next';
-import { dockScript, queryScript, kwinDock, DOCK_TITLE, BAR_TITLE, REPORT } from '../src/platform/kwin.mjs';
-import { fakeWindow, fakeKwin, queryBus, KWIN } from './kwin-fakes.mjs';
+import { dockScript, queryScript, kwinDock, BAR_TITLE, barMoving, REPORT } from '../src/platform/kwin.mjs';
+import { fakeWindow, fakeKwin, queryBus, barReport, KWIN } from './kwin-fakes.mjs';
 
 
-test('dock script docks only its own titled window, flush right and centered, through resizes and screen changes',()=>{
-  const dock=fakeWindow(4242,DOCK_TITLE,6,48),hub=fakeWindow(4242,'NutType',1180,820),other=fakeWindow(77,DOCK_TITLE,6,48);
-  const area={value:{x:340,y:1080,width:1920,height:1040}},kwin=fakeKwin([dock,hub,other],area);
-  vm.runInNewContext(dockScript(4242),kwin);
-  assert.deepEqual(dock.frameGeometry,{x:2254,y:1576,width:6,height:48});
-  assert.deepEqual([dock.keepAbove,dock.skipTaskbar,dock.skipPager,dock.skipSwitcher],[true,true,true,true]);
-  for(const w of [hub,other])assert.deepEqual([w.frameGeometry.x,w.keepAbove,w.skipTaskbar],[10,false,false]);
-  dock.resize(240,140);assert.deepEqual(dock.frameGeometry,{x:2020,y:1530,width:240,height:140});
-  dock.resize(6,48);assert.deepEqual(dock.frameGeometry,{x:2254,y:1576,width:6,height:48});
-  area.value={x:0,y:0,width:2560,height:1040};kwin.workspace.screensChanged.emit();
-  assert.deepEqual(dock.frameGeometry,{x:2554,y:496,width:6,height:48});
-  // Shown again later (hide unmaps it): a new window is adopted as it appears.
-  const again=fakeWindow(4242,DOCK_TITLE,6,48);kwin.workspace.windowAdded.emit(again);
-  assert.deepEqual([again.frameGeometry.x,again.keepAbove],[2554,true]);
-  kwin.workspace.windowAdded.emit(fakeWindow(4242,'Some other title',6,48));
-});
+const BOTTOM={edge:'bottom',at:0.5},script=(pid,anchor=BOTTOM)=>dockScript(pid,anchor,':1.50','n0nce');
 
-test('dock script hands focus back to the window the user was in',()=>{
-  const dock=fakeWindow(1,DOCK_TITLE,6,48),editor=fakeWindow(2,'Editor',800,600),browser=fakeWindow(3,'Browser',800,600);
-  const kwin=fakeKwin([dock,editor,browser],{value:{x:0,y:0,width:1000,height:1000}});
-  kwin.workspace.activeWindow=editor;vm.runInNewContext(dockScript(1),kwin);
-  const activate=w=>{kwin.workspace.activeWindow=w;kwin.workspace.windowActivated.emit(w);};
-  activate(dock);assert.equal(kwin.workspace.activeWindow,editor);
-  activate(browser);activate(null);activate(dock);assert.equal(kwin.workspace.activeWindow,browser);
-  browser.deleted=true;activate(dock);assert.equal(kwin.workspace.activeWindow,dock);
-});
-
-test('dock script adopts the controls bar too: kept above, bottom-center of the active screen, focus handed back',()=>{
-  const bar=fakeWindow(7,BAR_TITLE,680,112),editor=fakeWindow(2,'Editor',800,600),stranger=fakeWindow(8,BAR_TITLE,680,112);
-  const area={value:{x:0,y:0,width:1920,height:1040},second:{x:1920,y:0,width:2560,height:1400}},kwin=fakeKwin([bar,editor,stranger],area);
-  kwin.workspace.activeWindow=editor;vm.runInNewContext(dockScript(7),kwin);
-  assert.deepEqual(bar.frameGeometry,{x:620,y:880,width:680,height:112});
+test('bar script places only its own bar: bottom center at rest, in place through resizes and screen changes',()=>{
+  const bar=fakeWindow(4242,BAR_TITLE,56,12),hub=fakeWindow(4242,'NutType',1180,820),other=fakeWindow(77,BAR_TITLE,56,12);
+  const area={value:{x:340,y:1080,width:1920,height:1040}},kwin=fakeKwin([bar,hub,other],area);
+  vm.runInNewContext(script(4242),kwin);
+  assert.deepEqual({...bar.frameGeometry},{x:1272,y:2108,width:56,height:12});
   assert.deepEqual([bar.keepAbove,bar.skipTaskbar,bar.skipPager,bar.skipSwitcher],[true,true,true,true]);
-  assert.deepEqual([stranger.frameGeometry.x,stranger.keepAbove],[10,false]);
-  // Work moves to the second screen: the bar follows on the next activation, resize or screen change.
-  kwin.workspace.activeScreen='second';kwin.workspace.windowActivated.emit(editor);
-  assert.deepEqual(bar.frameGeometry,{x:2860,y:1240,width:680,height:112});
-  bar.resize(600,112);assert.deepEqual(bar.frameGeometry,{x:2900,y:1240,width:600,height:112});
-  area.second={x:1920,y:0,width:2560,height:1000};kwin.workspace.virtualScreenGeometryChanged.emit();
-  assert.deepEqual(bar.frameGeometry,{x:2900,y:840,width:600,height:112});
-  // Hidden and shown again: the new window is placed at once.
-  const again=fakeWindow(7,BAR_TITLE,680,112);kwin.workspace.windowAdded.emit(again);
-  assert.deepEqual([again.frameGeometry.x,again.frameGeometry.y,again.keepAbove],[2860,840,true]);
-  // KWin activates the bar (shown, clicked): focus goes back to the editor.
-  kwin.workspace.activeWindow=bar;kwin.workspace.windowActivated.emit(bar);assert.equal(kwin.workspace.activeWindow,editor);
+  for(const w of [hub,other])assert.deepEqual([w.frameGeometry.x,w.keepAbove,w.skipTaskbar],[10,false,false]);
+  bar.resize(240,92);assert.deepEqual({...bar.frameGeometry},{x:1180,y:2028,width:240,height:92});
+  bar.resize(56,12);assert.deepEqual({...bar.frameGeometry},{x:1272,y:2108,width:56,height:12});
+  area.value={x:0,y:0,width:2560,height:1040};kwin.workspace.screensChanged.emit();
+  assert.deepEqual({...bar.frameGeometry},{x:1252,y:1028,width:56,height:12});
+  // Shown again later (hide unmaps it): a new window is adopted as it appears.
+  const again=fakeWindow(4242,BAR_TITLE,56,12);kwin.workspace.windowAdded.emit(again);
+  assert.deepEqual([again.frameGeometry.x,again.keepAbove],[1252,true]);
+  // It reported once, at start: NutType then knows that the script runs.
+  assert.deepEqual(kwin.reports,[[':1.50',REPORT.path,REPORT.iface,REPORT.bar,'n0nce','bottom','0.5']]);
 });
 
-test('query script names the active window, as strings, and counts NutType\'s own dock and bar as none',()=>{
-  const dock=fakeWindow(1,DOCK_TITLE,6,48),bar=fakeWindow(1,BAR_TITLE,680,112),editor=fakeWindow(2,'Editor',800,600),hub=fakeWindow(1,'NutType',800,600),xterm=fakeWindow(3,'Terminal',800,600,{x11:true});
-  const ask=active=>{const kwin=fakeKwin([dock,bar,editor,hub],{value:{x:0,y:0,width:1000,height:1000}});kwin.workspace.activeWindow=active;vm.runInNewContext(queryScript(1,':1.9','n0nce'),kwin);return kwin.reports;};
+test('bar script: a drag follows the cursor, snaps to the nearest edge of that screen, reports it and stays there',()=>{
+  const bar=fakeWindow(7,BAR_TITLE,240,92),editor=fakeWindow(2,'Editor',800,600);
+  const area={value:{x:0,y:0,width:1920,height:1000},second:{x:1920,y:0,width:2560,height:1400}},kwin=fakeKwin([bar,editor],area),{workspace}=kwin;
+  const cursor=(x,y)=>{workspace.cursorPos={x,y};workspace.cursorPosChanged.emit();};
+  vm.runInNewContext(script(7),kwin);assert.deepEqual([bar.frameGeometry.x,bar.frameGeometry.y],[840,908]);
+  cursor(960,980);assert.equal(bar.frameGeometry.x,840);
+  bar.title(barMoving(120,72));cursor(1000,900);assert.deepEqual([bar.frameGeometry.x,bar.frameGeometry.y],[880,828]);
+  // Nothing pulls it back mid-drag: not an activation, not a screen change.
+  workspace.windowActivated.emit(editor);workspace.screensChanged.emit();assert.equal(bar.frameGeometry.x,880);
+  cursor(4400,700);bar.title(BAR_TITLE);
+  assert.deepEqual(kwin.reports.at(-1).slice(3),[REPORT.bar,'n0nce','right',String(bar.frameGeometry.y/1400+46/1400)]);
+  assert.equal(bar.frameGeometry.x,4240);
+  cursor(4300,100);assert.equal(bar.frameGeometry.x,4240);
+  // The pill keeps the same center, and follows the cursor to another screen at once.
+  const center=bar.frameGeometry.y+46;bar.resize(12,56);assert.deepEqual([bar.frameGeometry.x,bar.frameGeometry.y+28],[4468,center]);
+  cursor(100,100);assert.equal(bar.frameGeometry.x,1908);
+  // A flick: the cursor is already there when the title arrives, and moves no more.
+  workspace.cursorPos={x:20,y:500};bar.title(barMoving(6,28));bar.title(BAR_TITLE);assert.deepEqual(kwin.reports.at(-1).slice(5),['left','0.5']);assert.equal(bar.frameGeometry.x,0);
+  // A bar closed mid-drag lets the cursor go.
+  bar.title(barMoving(6,28));workspace.windowRemoved.emit(bar);const still=bar.frameGeometry.x;cursor(900,500);assert.equal(bar.frameGeometry.x,still);
+});
+
+test('bar script hands focus back to the window the user was in',()=>{
+  const bar=fakeWindow(1,BAR_TITLE,56,12),editor=fakeWindow(2,'Editor',800,600),browser=fakeWindow(3,'Browser',800,600);
+  const kwin=fakeKwin([bar,editor,browser],{value:{x:0,y:0,width:1000,height:1000}});
+  kwin.workspace.activeWindow=editor;vm.runInNewContext(script(1),kwin);
+  const activate=w=>{kwin.workspace.activeWindow=w;kwin.workspace.windowActivated.emit(w);};
+  activate(bar);assert.equal(kwin.workspace.activeWindow,editor);
+  activate(browser);activate(null);activate(bar);assert.equal(kwin.workspace.activeWindow,browser);
+  browser.deleted=true;activate(bar);assert.equal(kwin.workspace.activeWindow,bar);
+});
+
+test('query script names the active window, as strings, and counts NutType\'s own bar as none, dragged or not',()=>{
+  const dragged=fakeWindow(1,barMoving(3,4),56,12),bar=fakeWindow(1,BAR_TITLE,56,12),editor=fakeWindow(2,'Editor',800,600),hub=fakeWindow(1,'NutType',800,600),xterm=fakeWindow(3,'Terminal',800,600,{x11:true});
+  const ask=active=>{const kwin=fakeKwin([dragged,bar,editor,hub],{value:{x:0,y:0,width:1000,height:1000}});kwin.workspace.activeWindow=active;vm.runInNewContext(queryScript(1,':1.9','n0nce'),kwin);return kwin.reports;};
   const head=[':1.9',REPORT.path,REPORT.iface,REPORT.member,'n0nce'];
   assert.deepEqual(ask(editor),[[...head,String(editor.internalId),'2','class-2','Editor','wayland']]);
   assert.deepEqual(ask(hub),[[...head,String(hub.internalId),'1','class-1','NutType','wayland']]);
   // An XWayland window: KWin names its class X11Window.
   assert.deepEqual(ask(xterm),[[...head,String(xterm.internalId),'3','class-3','Terminal','x11']]);
-  for(const w of [dock,bar,null])assert.deepEqual(ask(w),[[...head,'','','','','']]);
+  for(const w of [dragged,bar,null])assert.deepEqual(ask(w),[[...head,'','','','','']]);
   // A title that changed since the last activation: the query reads it now.
   editor.caption='Password manager';assert.equal(ask(editor)[0][8],'Password manager');
 });
@@ -75,10 +80,15 @@ test('query script text carries bus name and nonce as data, not code',()=>{
 });
 
 
-// Fake session bus for script loads: answer(message) gives each call's reply.
-function busOf(answer){
+// Fake session bus for script loads: answer(message) gives each call's reply. A started script reports, unless mute.
+function busOf(answer,{mute=()=>false}={}){
+  let text;
   const bus={name:':1.50',handlers:[],sent:[],addMethodHandler:fn=>bus.handlers.push(fn),send:message=>bus.sent.push(message),
-    call:message=>message.member==='GetNameOwner'?Promise.resolve({body:[KWIN]}):answer(message)};
+    call:async message=>{
+      if(message.member==='GetNameOwner')return {body:[KWIN]};
+      if(message.member==='loadScript')text=fs.readFileSync(message.body[0],'utf8');
+      const reply=await answer(message);if(message.member==='start'&&!mute())setTimeout(()=>bus.handlers.forEach(fn=>fn(barReport(text))),1);return reply;
+    }};
   return bus;
 }
 
@@ -88,7 +98,7 @@ test('kwinDock loads, runs and unloads its own named script in order, and remove
   const kwin=kwinDock({file,pid:99,bus});
   await Promise.all([kwin.set(true),kwin.set(true)]);
   assert.equal(kwin.loaded,true);assert.match(fs.readFileSync(file,'utf8'),/const PID=99,/);
-  assert.deepEqual(calls,[['/Scripting','unloadScript','nuttype-dock-99'],['/Scripting','loadScript',file,'nuttype-dock-99'],['/Scripting/Script7','run']]);
+  assert.deepEqual(calls,[['/Scripting','unloadScript','nuttype-dock-99'],['/Scripting','loadScript',file,'nuttype-dock-99'],['/Scripting','start']]);
   calls.length=0;await kwin.set(false);
   assert.deepEqual(calls,[['/Scripting','unloadScript','nuttype-dock-99']]);assert.equal(kwin.loaded,false);assert.equal(fs.existsSync(file),false);
   fs.rmSync(dir,{recursive:true,force:true});
@@ -101,14 +111,31 @@ const fakeBus=(calls,fail=()=>{})=>busOf(message=>{calls.push(message.member);co
 
 test('kwinDock: a refused, failed or stalled load leaves nothing behind, and the next set(true) retries',async t=>{
   const file=scratch(t);
-  for(const [failing,answer,message] of [['loadScript',-1,/did not load/],['run',new Error('no run'),/no run/],['loadScript',new Error('no load'),/no load/],['run','stall',/did not answer/]]){
+  for(const [failing,answer,message] of [['loadScript',-1,/did not load/],['start',new Error('no run'),/no run/],['loadScript',new Error('no load'),/no load/],['start','stall',/did not answer/]]){
     const calls=[];let broken=true;
     const kwin=kwinDock({file,pid:5,callLimit:30,bus:fakeBus(calls,member=>broken&&member===failing?answer:undefined)});
     await assert.rejects(kwin.set(true),message);
     assert.equal(kwin.loaded,false);assert.equal(fs.existsSync(file),false);assert.equal(calls.at(-1),'unloadScript');
     broken=false;calls.length=0;await kwin.set(true);
-    assert.equal(kwin.loaded,true);assert.deepEqual(calls,['unloadScript','loadScript','run']);
+    assert.equal(kwin.loaded,true);assert.deepEqual(calls,['unloadScript','loadScript','start']);
   }
+});
+
+test('kwinDock: a script that KWin loads but never runs is a failed load, not a silent one',async t=>{
+  const file=scratch(t),calls=[];let muted=true;
+  const kwin=kwinDock({file,pid:5,callLimit:30,bus:busOf(async message=>{calls.push(message.member);return {body:message.member==='loadScript'?[2]:[true]};},{mute:()=>muted})});
+  await assert.rejects(kwin.set(true),/did not answer/);assert.equal(kwin.loaded,false);assert.equal(calls.at(-1),'unloadScript');
+  muted=false;await kwin.set(true);assert.equal(kwin.loaded,true);
+});
+
+test('kwinDock: a dropped bar reaches onMoved only from KWin, with the script\'s nonce and a sane anchor',async t=>{
+  const file=scratch(t),moves=[],bus=busOf(async message=>({body:message.member==='loadScript'?[3]:[true]}));
+  const kwin=kwinDock({file,pid:5,bus,anchor:()=>({edge:'left',at:0.25}),onMoved:anchor=>moves.push(anchor)});
+  await kwin.set(true);const text=fs.readFileSync(file,'utf8');assert.match(text,/let anchor=\{"edge":"left","at":0.25\}/);assert.deepEqual(moves,[]);
+  const drop=(...args)=>bus.handlers[0](barReport(text,...args));
+  drop('right','0.4');assert.deepEqual(moves,[{edge:'right',at:0.4}]);
+  drop('right','0.9',{sender:':1.66'});drop('right','0.9',{nonce:'0'.repeat(32)});drop('top','0.9');drop('left','2');drop('left','NaN');
+  assert.equal(moves.length,1);await kwin.set(false);drop('left','0.1');assert.equal(moves.length,1);
 });
 
 test('kwinDock: a session bus that throws at once rejects cleanly and leaves no file',async t=>{
@@ -158,11 +185,11 @@ test('kwinDock holdQuit: once, unloads after a pending load, and quits by the de
   const file=scratch(t),event=()=>({prevented:false,preventDefault(){this.prevented=true;}});
   // Pending load: quit waits for it, then unloads.
   let calls=[],quits=0,release;const gate=new Promise(resolve=>{release=resolve;});
-  const slow=busOf(async message=>{calls.push(message.member);if(message.member==='run')await gate;return {body:message.member==='loadScript'?[3]:[true]};});
+  const slow=busOf(async message=>{calls.push(message.member);if(message.member==='start')await gate;return {body:message.member==='loadScript'?[3]:[true]};});
   let kwin=kwinDock({file,pid:6,bus:slow});const loading=kwin.set(true);
   const first=event();assert.equal(kwin.holdQuit(first,{quit:()=>quits++}),true);assert.equal(first.prevented,true);
   await new Promise(resolve=>setTimeout(resolve,10));release();await loading;await new Promise(resolve=>setTimeout(resolve,10));
-  assert.deepEqual(calls,['unloadScript','loadScript','run','unloadScript']);assert.equal(quits,1);assert.equal(fs.existsSync(file),false);
+  assert.deepEqual(calls,['unloadScript','loadScript','start','unloadScript']);assert.equal(quits,1);assert.equal(fs.existsSync(file),false);
   const second=event();assert.equal(kwin.holdQuit(second,{quit:()=>quits++}),false);assert.equal(second.prevented,false);
   // Stalled KWin: quit still goes ahead at the deadline, once.
   calls=[];quits=0;kwin=kwinDock({file,pid:7,callLimit:10_000,bus:fakeBus(calls,member=>member==='unloadScript'&&calls.length>3?'stall':undefined)});
@@ -170,11 +197,7 @@ test('kwinDock holdQuit: once, unloads after a pending load, and quits by the de
   await new Promise(resolve=>setTimeout(resolve,60));assert.equal(quits,1);assert.equal(kwin.holdQuit(event(),{quit:()=>quits++},20),false);
 });
 
-test('floating page title is the one the dock script matches',()=>{
-  assert.match(fs.readFileSync(new URL('../src/renderer/floating.html',import.meta.url),'utf8'),new RegExp(`<title>${DOCK_TITLE}</title>`));
-});
-
-test('controls bar page title is the one the dock script matches',()=>{
+test('bar page title is the one the bar script matches',()=>{
   assert.match(fs.readFileSync(new URL('../src/renderer/overlay.html',import.meta.url),'utf8'),new RegExp(`<title>${BAR_TITLE}</title>`));
 });
 

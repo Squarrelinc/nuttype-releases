@@ -1,45 +1,69 @@
 import dbus from 'dbus-next';
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import { placeBar, snapBar, validAnchor } from './bar.mjs';
 
 // Wayland clients cannot place or raise their own windows. On KDE Plasma a KWin script, loaded at runtime and never
-// saved to KWin's config, docks NutType's floating button and controls bar. Undo: quit (the script unloads).
-export const DOCK_TITLE='NutType dictation button',BAR_TITLE='NutType controls';
-// Where a query script answers: an object on NutType's own session-bus connection.
-export const REPORT={path:'/com/squarrel/nuttype/KWin',iface:'com.squarrel.nuttype.KWin',member:'Active'};
-const own=`const mine=w=>!!w&&w.pid===PID&&(w.caption===DOCK||w.caption===BAR);`;
-const consts=pid=>`const PID=${JSON.stringify(pid)},DOCK=${JSON.stringify(DOCK_TITLE)},BAR=${JSON.stringify(BAR_TITLE)};`;
+// saved to KWin's config, places NutType's dictation bar. Undo: quit (the script unloads).
+export const BAR_TITLE='NutType controls',barMoving=(x,y)=>`${BAR_TITLE} (moving ${x},${y})`;
+// Where the scripts answer: an object on NutType's own session-bus connection.
+export const REPORT={path:'/com/squarrel/nuttype/KWin',iface:'com.squarrel.nuttype.KWin',member:'Active',bar:'Bar'};
+const own=`const mine=w=>!!w&&w.pid===PID&&w.caption.indexOf(BAR)===0;`;
+const consts=pid=>`const PID=${JSON.stringify(pid)},BAR=${JSON.stringify(BAR_TITLE)};`;
 
-// KWin script text: windows of this process with the dock's or the bar's title only. Keep above, out of taskbar, pager
-// and switcher. Dock: flush with the first screen's right work-area edge, vertically centered. Bar: centered 160 px above
-// the bottom of the work area of the screen the user works on, as on Windows and X11. Again after every resize, screen
-// change or activation. Wayland has no non-focusable toplevel: when KWin activates either window (shown, clicked), focus
-// goes straight back to the window the user was typing in, so dictation pastes there.
-export function dockScript(pid){
+// KWin script text: this process's bar only (pid and title). Keep above, out of taskbar, pager and switcher. The bar sits
+// at its anchor (src/platform/bar.mjs) on the cursor's screen, again after every resize, screen change or activation.
+// While NutType titles it barMoving(x, y) it follows the cursor, held at that point of the bar; then it snaps to the nearest edge, and the script reports that
+// anchor to bus name `to` with `nonce`. It reports once at start too, so NutType knows that the script runs. Wayland has no
+// non-focusable toplevel: when KWin activates the bar (shown, clicked), focus goes straight back to the window the user
+// was typing in, so dictation lands there.
+export function dockScript(pid,anchor,to,nonce){
   return `${consts(pid)}
 ${own}
-const area=s=>workspace.clientArea(KWin.MaximizeArea,s,workspace.currentDesktop);
+${placeBar}
+${snapBar}
+let anchor=${JSON.stringify({edge:anchor.edge,at:anchor.at})},moving=null;
+const report=()=>callDBus(${JSON.stringify(to)},${JSON.stringify(REPORT.path)},${JSON.stringify(REPORT.iface)},${JSON.stringify(REPORT.bar)},${JSON.stringify(nonce)},anchor.edge,String(anchor.at));
+const area=()=>workspace.clientArea(KWin.MaximizeArea,workspace.screenAt(workspace.cursorPos)||workspace.activeScreen,workspace.currentDesktop);
 function place(w){
-  const g=w.frameGeometry,dock=w.caption===DOCK,a=area(dock?workspace.screens[0]:workspace.activeScreen);
-  const x=dock?a.x+a.width-g.width:Math.round(a.x+(a.width-g.width)/2),y=dock?Math.round(a.y+(a.height-g.height)/2):a.y+a.height-160;
-  if(Math.abs(g.x-x)>0.5||Math.abs(g.y-y)>0.5)w.frameGeometry={x:x,y:y,width:g.width,height:g.height};
+  if(moving)return;
+  const g=w.frameGeometry,p=placeBar(area(),anchor,g.width,g.height);
+  if(Math.abs(g.x-p.x)>0.5||Math.abs(g.y-p.y)>0.5)w.frameGeometry=p;
+}
+function follow(){
+  const g=moving.w.frameGeometry,c=workspace.cursorPos;
+  moving.w.frameGeometry={x:c.x-moving.x,y:c.y-moving.y,width:g.width,height:g.height};
+}
+let screen=null;
+function track(){
+  if(moving){follow();return;}
+  const now=workspace.screenAt(workspace.cursorPos);if(now&&now!==screen){screen=now;all();}
+}
+function titled(w){
+  const at=/\\(moving (\\d+),(\\d+)\\)/.exec(w.caption);
+  if(at){moving={w:w,x:Number(at[1]),y:Number(at[2])};follow();return;}
+  if(!moving)return;
+  follow();moving=null;const g=w.frameGeometry;anchor=snapBar(area(),g.x+g.width/2,g.y+g.height/2);place(w);report();
 }
 function adopt(w){
   if(!mine(w))return;
-  w.keepAbove=true;w.skipTaskbar=true;w.skipPager=true;w.skipSwitcher=true;
-  place(w);w.frameGeometryChanged.connect(()=>place(w));
+  moving=null;w.keepAbove=true;w.skipTaskbar=true;w.skipPager=true;w.skipSwitcher=true;
+  place(w);w.frameGeometryChanged.connect(()=>place(w));w.captionChanged.connect(()=>titled(w));
 }
 const all=()=>workspace.windowList().filter(mine).forEach(place);
 let last=mine(workspace.activeWindow)?null:workspace.activeWindow;
 workspace.windowActivated.connect(w=>{if(!mine(w)){if(w)last=w;all();return;}if(last&&!last.deleted)workspace.activeWindow=last;});
 workspace.windowList().forEach(adopt);
 workspace.windowAdded.connect(adopt);
+workspace.windowRemoved.connect(w=>{if(moving&&moving.w===w)moving=null;});
+workspace.cursorPosChanged.connect(track);
 workspace.screensChanged.connect(all);
 workspace.virtualScreenGeometryChanged.connect(all);
+report();
 `;
 }
 
-// One-shot query: the active window now, sent once to bus name `to` with `nonce`. NutType's dock and bar count as none.
+// One-shot query: the active window now, sent once to bus name `to` with `nonce`. NutType's bar counts as none.
 // Kind: 'x11' for an XWayland window (KWin names its class X11Window; KWin 6.8 has no property for it), else 'wayland'.
 export function queryScript(pid,to,nonce){
   return `${consts(pid)}
@@ -60,12 +84,18 @@ export function activeReport(msg){
 
 // One KWin script per NutType process. set(on) calls run in order; file is the script's path (NutType's data folder).
 // Each KWin call gets callLimit ms, so a stalled KWin never blocks later calls. A missing session bus rejects too.
-export function kwinDock({file,pid=process.pid,bus,callLimit=5000}){
-  const name=`nuttype-dock-${pid}`,pending=new Map();let loaded=false,quitting=false,listening=false,chain=Promise.resolve();
+// anchor(): the bar's place when the script loads. onMoved(anchor): the user dropped the bar there.
+export function kwinDock({file,pid=process.pid,bus,callLimit=5000,anchor=()=>({edge:'bottom',at:0.5}),onMoved=()=>{}}){
+  const name=`nuttype-dock-${pid}`,pending=new Map();let loaded=false,quitting=false,listening=false,placer,chain=Promise.resolve();
   // An answer counts only with its query's nonce and from the KWin owner read for that query: only KWin, or a KWin
   // script, can name the target.
   const onCall=msg=>{
     if(msg.path!==REPORT.path)return false;
+    if(placer&&msg.member===REPORT.bar&&msg.interface===REPORT.iface&&msg.sender===placer.owner&&msg.signature==='sss'&&msg.body[0]===placer.nonce){
+      const moved={edge:msg.body[1],at:Number(msg.body[2])};bus.send(dbus.Message.newMethodReturn(msg));
+      if(placer.ready){placer.ready();placer.ready=undefined;}else if(validAnchor(moved))onMoved(moved);
+      return true;
+    }
     const query=pending.get(msg.body?.[0]),ok=!!query&&msg.sender===query.owner&&msg.interface===REPORT.iface;
     if(ok)query.resolve(activeReport(msg));
     bus.send(ok?dbus.Message.newMethodReturn(msg):dbus.Message.newError(msg,'org.freedesktop.DBus.Error.AccessDenied','Not KWin.'));
@@ -81,15 +111,26 @@ export function kwinDock({file,pid=process.pid,bus,callLimit=5000}){
     await fs.promises.writeFile(path,text,{mode:0o600});
     const [id]=(await call('/Scripting','org.kde.kwin.Scripting','loadScript','ss',[path,script])).body;
     if(!(id>=0))throw new Error('KWin did not load the NutType script.');
-    await call(`/Scripting/Script${id}`,'org.kde.kwin.Script','run');
+    // KWin numbers a script by how many are loaded, so after an unload two can share one /Scripting/Script<id>, and run
+    // there reaches only the older one. start runs every loaded script that does not run yet.
+    await call('/Scripting','org.kde.kwin.Scripting','start');
+  };
+  const kwinOwner=async()=>{
+    const [owner]=(await call('/org/freedesktop/DBus','org.freedesktop.DBus','GetNameOwner','s',['org.kde.KWin'],'org.freedesktop.DBus')).body;
+    if(!bus.name)throw new Error('Session bus has no name.');
+    return owner;
   };
   async function load(){
     // A NutType that crashed with this same process id left its script behind: drop it (inert, its windows are gone).
-    try{await drop();await runScript(dockScript(pid),name,file);loaded=true;}
+    try{
+      const owner=await kwinOwner(),nonce=randomBytes(16).toString('hex');await drop();
+      const ready=new Promise(resolve=>{placer={owner,nonce,ready:resolve};});
+      await runScript(dockScript(pid,anchor(),bus.name,nonce),name,file);await timed(ready);loaded=true;
+    }
     // Any failure: nothing of NutType's stays in KWin or on disk, and the next set(true) tries again.
-    catch(error){fs.rmSync(file,{force:true});await drop().catch(()=>{});throw error;}
+    catch(error){placer=undefined;fs.rmSync(file,{force:true});await drop().catch(()=>{});throw error;}
   }
-  async function unload(){loaded=false;try{await drop();}finally{fs.rmSync(file,{force:true});}}
+  async function unload(){loaded=false;placer=undefined;try{await drop();}finally{fs.rmSync(file,{force:true});}}
   const set=on=>{const run=chain.then(()=>on===loaded?undefined:on?load():unload());chain=run.catch(()=>{});return run;};
   // The active window now, asked of KWin each time, never cached: {id,pid,app,title,x11}, id '' when none. Rejects when KWin
   // cannot answer within limit ms; callers then refuse to paste. The answer returns the moment it arrives. Cleanup waits
@@ -99,8 +140,7 @@ export function kwinDock({file,pid=process.pid,bus,callLimit=5000}){
     const nonce=randomBytes(16).toString('hex'),script=`nuttype-query-${pid}-${nonce.slice(0,12)}`,path=file.replace(/\.js$/,'')+`-query-${nonce.slice(0,12)}.js`;
     let done=false,started;
     const ask=async()=>{
-      const [owner]=(await call('/org/freedesktop/DBus','org.freedesktop.DBus','GetNameOwner','s',['org.kde.KWin'],'org.freedesktop.DBus')).body;
-      if(!bus.name)throw new Error('Session bus has no name.');
+      const owner=await kwinOwner();
       if(done)throw new Error('KWin did not answer.');
       const answer=new Promise(resolve=>pending.set(nonce,{owner,resolve}));
       started=runScript(queryScript(pid,bus.name,nonce),script,path);
