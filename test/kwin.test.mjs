@@ -144,9 +144,10 @@ test('kwinDock: a session bus that throws at once rejects cleanly and leaves no 
   await new Promise(resolve=>setTimeout(resolve,40)); // no stray timeout rejection may follow (node:test fails on one)
 });
 
+// Only a query that must fail gets a short limit: each one writes its script to disk first, which a busy machine can delay.
 test('kwinDock query: the active window now, from KWin only, with its own nonce; checked; nothing left behind',async t=>{
   const file=scratch(t),dir=path.dirname(file);let active=fakeWindow(2,'notes.txt',800,600),sender=KWIN;
-  const bus=queryBus({active:()=>active,sender:()=>sender}),kwin=kwinDock({file,pid:9,bus,callLimit:100});
+  const bus=queryBus({active:()=>active,sender:()=>sender}),kwin=kwinDock({file,pid:9,bus});
   assert.deepEqual(await kwin.query(),{id:String(active.internalId),pid:2,app:'class-2',title:'notes.txt',x11:false});
   assert.equal(bus.sent.at(-1).type,dbus.MessageType.METHOD_RETURN);
   // Fresh each time: a new window or a new title shows at once.
@@ -159,14 +160,14 @@ test('kwinDock query: the active window now, from KWin only, with its own nonce;
   assert.deepEqual(fs.readdirSync(dir),[]);
   // Another session process answering: refused, and the query fails (callers refuse to paste) rather than trusting it.
   active=fakeWindow(3,'chat',800,600);sender=':1.66';
-  await assert.rejects(kwin.query(),/KWin did not answer/);assert.equal(bus.sent.at(-1).errorName,'org.freedesktop.DBus.Error.AccessDenied');
+  await assert.rejects(kwin.query({limit:1000}),/KWin did not answer/);assert.equal(bus.sent.at(-1).errorName,'org.freedesktop.DBus.Error.AccessDenied');
 });
 
 test('kwinDock query: KWin replaced (new owner) or a bad answer never yields a target',async t=>{
   // The answer comes from the old KWin connection after org.kde.KWin moved: refused.
   let owner=KWIN;const active=fakeWindow(2,'notes.txt',800,600);
-  const moved=queryBus({active:()=>active,owner:()=>owner}),kwin=kwinDock({file:scratch(t),pid:9,bus:moved,callLimit:100});
-  owner=':1.99';await assert.rejects(kwin.query(),/KWin did not answer/);
+  const moved=queryBus({active:()=>active,owner:()=>owner}),kwin=kwinDock({file:scratch(t),pid:9,bus:moved});
+  owner=':1.99';await assert.rejects(kwin.query({limit:1000}),/KWin did not answer/);
   // A stray answer with no matching nonce: refused, handled.
   const stray=new dbus.Message({type:dbus.MessageType.METHOD_CALL,serial:1,sender:KWIN,path:REPORT.path,interface:REPORT.iface,member:REPORT.member,signature:'ssssss',body:['nope','','','','','']});
   assert.equal(moved.handlers[0](stray),true);assert.equal(moved.sent.at(-1).errorName,'org.freedesktop.DBus.Error.AccessDenied');
@@ -175,7 +176,7 @@ test('kwinDock query: KWin replaced (new owner) or a bad answer never yields a t
   const id=String(active.internalId);
   for(const bad of [a=>[a[0],'not-a-uuid',...a.slice(2)],a=>[a[0],id,'12x',...a.slice(3)],a=>[...a.slice(0,3),'a'.repeat(257),...a.slice(4)],a=>[...a.slice(0,4),'b'.repeat(4097),a[5]],a=>[a[0],'',...a.slice(2)],
     a=>[...a.slice(0,5),'X11'],a=>[...a.slice(0,5),''],a=>a.slice(0,5)]){
-    const k=kwinDock({file:scratch(t),pid:9,bus:queryBus({active:()=>active,body:bad}),callLimit:100});
+    const k=kwinDock({file:scratch(t),pid:9,bus:queryBus({active:()=>active,body:bad})});
     assert.deepEqual(await k.query(),{id:'',pid:0,app:'',title:'',x11:false});
   }
 });

@@ -23,3 +23,10 @@ export function snapBar(area,x,y){
 // at work. note: a message with its actions.
 const SIZES={rest:[56,12],open:[240,92],live:[168,48],note:[372,132]},SIDE={rest:[12,56],open:[240,140],live:[48,168],note:[372,132]};
 export const barSize=(mode,edge)=>{const sizes=edge==='bottom'?SIZES:SIDE;return Object.hasOwn(sizes,mode)?sizes[mode]:undefined;};
+
+// Windows gives no window under about 32 by 39 px. In a larger window than the bar needs (real), this is the part the bar
+// needs: against its edge, where the page draws the pill. Empty: all of it, also when only display scaling rounded it up.
+export function barShape(edge,real,width,height){
+  if(real.width-width<4&&real.height-height<4)return [];
+  return [{x:edge==='right'?Math.max(0,real.width-width):0,y:edge==='bottom'?Math.max(0,real.height-height):0,width,height}];
+}

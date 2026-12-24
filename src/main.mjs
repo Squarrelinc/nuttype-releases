@@ -16,7 +16,7 @@ import { collision, insights, isSensitive, saveNoteVersion, wordCount, spellingC
 import { rewrite, modelsAt, localEndpoint } from './core/llm.mjs';
 import { createDesktop } from './platform/desktop.mjs';
 import { kwinDock, BAR_TITLE, barMoving } from './platform/kwin.mjs';
-import { placeBar, snapBar, barSize } from './platform/bar.mjs';
+import { placeBar, snapBar, barShape, barSize } from './platform/bar.mjs';
 import { parseTranscript, parseCalendar, meetingEvidence, transcribeSpeakers } from './core/meeting.mjs';
 import { startRelay, createRelayServer, pairDevice, relayService, tokenHash } from './relay.mjs';
 import { QUIT_SAFE, createHost } from './sconnect/host.mjs';
@@ -145,11 +145,15 @@ let raised=false,barMode='rest',barDrag;
 const cursorArea=()=>screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
 // The resting pill needs a place on an edge: not on Wayland without KWin, nor before NutType's KWin script runs.
 const barRests=()=>barDocks&&store.state.floatingButton&&(!kwin||kwin.loaded);
+// Windows makes small windows larger, so there the window is at least 40 by 40 and barShape cuts off the spare part.
+const barWindow=()=>{const size=barSize(barMode,store.state.bar.edge);return process.platform==='win32'?size.map(side=>Math.max(side,40)):size;};
 function applyBar(){
   if(!overlay||overlay.isDestroyed()||barDrag)return;
-  const [width,height]=barSize(barMode,store.state.bar.edge);overlay.setBounds(placeBar(cursorArea(),store.state.bar,width,height)); // Wayland takes the size; the KWin script places
+  const {bar}=store.state,[width,height]=barSize(barMode,bar.edge);overlay.setBounds(placeBar(cursorArea(),bar,...barWindow())); // Wayland takes the size; the KWin script places
+  if(process.platform==='win32')overlay.setShape(barShape(bar.edge,overlay.getBounds(),width,height));
   if(!raised&&!barRests()){overlay.hide();return;}
-  if(!overlay.isVisible())overlay.showInactive();overlay.setAlwaysOnTop(true,'floating');
+  // Not 'floating': on Windows that ties the bar to the taskbar's place, and it sinks behind other windows when the taskbar does.
+  if(!overlay.isVisible())overlay.showInactive();overlay.setAlwaysOnTop(true,'pop-up-menu');
 }
 // While the bar is dragged it follows the cursor, held where the pointer went down (x, y in the window). Wayland windows
 // cannot move themselves: the title tells the KWin script.
@@ -157,8 +161,10 @@ const dragPoint=()=>{const point=screen.getCursorScreenPoint();return {x:point.x
 function dragBar({x,y}){
   if(![x,y].every(value=>Number.isInteger(value)&&value>=0&&value<=400))throw new Error('Invalid request.');
   if(!barDocks)return;
-  if(!barDrag){barDrag={x,y};if(kwin)overlay.setTitle(barMoving(x,y));}
-  if(!kwin){const at=dragPoint();overlay.setPosition(at.x,at.y);}
+  // The cut is in pixels of the screen it was made on: none during a drag, which can cross to another scale.
+  if(!barDrag){barDrag={x,y};if(kwin)overlay.setTitle(barMoving(x,y));if(process.platform==='win32')overlay.setShape([]);}
+  // Not setPosition: it passes the size read back, which grows by rounding at 125% or 150%, move after move.
+  if(!kwin){const [width,height]=barWindow();overlay.setBounds({...dragPoint(),width,height});}
 }
 function dropBar(){
   if(!barDrag)return;const {x,y}=dragPoint();barDrag=undefined;if(kwin){overlay.setTitle(BAR_TITLE);return;}
