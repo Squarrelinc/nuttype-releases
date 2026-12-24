@@ -18,7 +18,10 @@ function rig(t, config = {}, options = {}) {
   const home = temp(t);
   fs.writeFileSync(path.join(home, 'fake-codex.json'), JSON.stringify(config));
   const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot ?? '', TEMP: os.tmpdir(), TMP: os.tmpdir(), CODEX_HOME: home, ...DESTINATIONS };
-  const cli = new CliCleanup({ env, find: () => ({ command: process.execPath, args: [fake], node: true }), sources: () => [], ...options });
+  // Best effort: some tests leave a child running in here, and Windows cannot remove a folder in use.
+  const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'nuttype-cli-work-'));
+  t.after(() => { try { fs.rmSync(tmpdir, { recursive: true, force: true }); } catch {} });
+  const cli = new CliCleanup({ env, tmpdir, find: () => ({ command: process.execPath, args: [fake], node: true }), sources: () => [], ...options });
   const entries = () => { try { return fs.readFileSync(path.join(home, 'fake-codex.log'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse); } catch { return []; } };
   const set = change => fs.writeFileSync(path.join(home, 'fake-codex.json'), JSON.stringify({ ...config, ...change }));
   return { cli, home, entries, set, modes: () => entries().map(entry => entry.mode) };

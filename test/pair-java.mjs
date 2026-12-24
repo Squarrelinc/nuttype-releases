@@ -51,7 +51,7 @@ try {
     'mobile/android/crypto/com/squarrel/nuttype/PairStore.java', 'test/PairFlowCheck.java'], { cwd: root, encoding: 'utf8' });
   if (javac.error || javac.status !== 0) throw new Error(`javac (JDK 11+) failed:\n${javac.error?.message ?? ''}${javac.stdout}${javac.stderr}`);
   const made = pairing.invite(`http://127.0.0.1:${server.address().port}`, 'com.squarrel.nuttype.qa');
-  const java = spawn('java', ['-cp', [classes, jar].join(path.delimiter), 'com.squarrel.nuttype.PairFlowCheck', made.link], { cwd: root });
+  const java = spawn('java', [`-Djava.io.tmpdir=${work}`, '-cp', [classes, jar].join(path.delimiter), 'com.squarrel.nuttype.PairFlowCheck', made.link], { cwd: root });
   let stdout = '', stderr = '';
   java.stderr.on('data', d => { stderr += d; });
   java.stdout.on('data', d => {

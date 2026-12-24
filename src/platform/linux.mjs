@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { KeyMonitor } from './keyboard.mjs';
+import { joinIBus } from './ibus.mjs';
 import { keysOf, isHold } from '../renderer/shortcut.mjs';
 
 // KDE Wayland: Copy goes to Klipper, plain strings over D-Bus (an app without keyboard focus cannot set the Wayland
@@ -35,29 +36,36 @@ export function capsLock(dir='/sys/class/leds'){
   let names=[];try{names=fs.readdirSync(dir).filter(name=>name.endsWith('::capslock'));}catch{}
   return names.some(name=>{try{return fs.readFileSync(path.join(dir,name,'brightness'),'utf8').trim()!=='0';}catch{return false;}});
 }
-// KDE Sticky Keys (KWin's stickykeys plugin: kaccessrc, [Keyboard] StickyKeys, off by default) latches or locks a
-// modifier after its key goes up, which the keyboard never shows. Read as KConfig reads it, every run: the user's file
-// over the system ones (XDG_CONFIG_DIRS), an entry or group marked [$i] (immutable) final. No file or entry: off.
-// Fails safe, not a full KConfig parser: any other [ line ends the group, any [$…] option counts, and any value but
-// empty, false, off, no or 0 is on.
-export function stickyKeys(env=process.env){
+// One KDE setting, read as KConfig reads it, every run: the user's file over the system ones (XDG_CONFIG_DIRS), an entry
+// or group marked [$i] (immutable) final. No file or entry: undefined. Not a full KConfig parser: any other [ line ends
+// the group, and any [$…] option on the key counts.
+function kconfig(file,group,key,env){
   const dirs=[env.XDG_CONFIG_HOME||path.join(env.HOME??'','.config'),...(env.XDG_CONFIG_DIRS||'/etc/xdg').split(':').filter(Boolean)];
   let value;
   for(const dir of dirs.reverse()){
-    let text,keyboard=false,fixed=false,locked=false;try{text=fs.readFileSync(path.join(dir,'kaccessrc'),'utf8');}catch{continue;}
+    let text,inside=false,fixed=false,locked=false;try{text=fs.readFileSync(path.join(dir,file),'utf8');}catch{continue;}
     for(const line of text.split(/\r?\n/).map(line=>line.trim())){
-      if(line.startsWith('[')){const header=/^\[Keyboard\](\[\$i\])?$/.exec(line);keyboard=!!header;fixed=!!header?.[1];continue;}
-      const entry=/^StickyKeys((?:\[\$[^\]]*\])*)\s*=(.*)$/.exec(line);if(keyboard&&entry){value=entry[2].trim();locked=entry[1].includes('i')||fixed;}
+      if(line.startsWith('[')){fixed=line===`[${group}][$i]`;inside=fixed||line===`[${group}]`;continue;}
+      const entry=/^(\w+)((?:\[\$[^\]]*\])*)\s*=(.*)$/.exec(line);if(inside&&entry?.[1]===key){value=entry[3].trim();locked=entry[2].includes('i')||fixed;}
     }
     if(locked)break;
   }
-  return !!value&&!/^(false|off|no|0)$/i.test(value);
+  return value;
 }
+// KDE Sticky Keys (KWin's stickykeys plugin: kaccessrc, [Keyboard] StickyKeys, off by default) latches or locks a
+// modifier after its key goes up, which the keyboard never shows. Fails safe: any value but empty, false, off, no or 0 is on.
+export function stickyKeys(env=process.env){const value=kconfig('kaccessrc','Keyboard','StickyKeys',env);return !!value&&!/^(false|off|no|0)$/i.test(value);}
+// IBus is the input method KWin starts (System Settings, Virtual Keyboard), by its launcher.
+export function ibusSet(env=process.env){return /ibus/i.test(kconfig('kwinrc','Wayland','InputMethod',env)??'');}
 // KWin's keysym typing (fakeinputbackend.cpp) is right from 6.6.6: 6.4 has none (the portal maps through a US keymap),
 // 6.5 drops keysyms off the active layout, 6.6.0 to 6.6.5 clear Caps Lock and the layout for each key.
 const KWIN_TYPES=[6,6,6];
 const older=(a,b)=>{const i=a.findIndex((n,j)=>n!==b[j]);return i>=0&&a[i]<b[i];};
-const CHECK_EVERY=20,KEY_WAIT=2000;
+// COMMIT: characters per IBus commit; Wayland messages hold 4096 bytes, a character takes up to 4.
+const CHECK_EVERY=20,KEY_WAIT=2000,COMMIT=500;
+// Typing through an input method (LinuxDesktop.inputMethod): the Shift key's keysym, the characters a US layout types
+// with Shift, and the ms waited after each Shift change.
+const SHIFT=0xffe1,US_SHIFTED=/[A-Z~!@#$%^&*()_+{}|:"<>?]/,SHIFT_WAIT=30;
 const flip=c=>/^[a-z]$/.test(c)?c.toUpperCase():/^[A-Z]$/.test(c)?c.toLowerCase():c;
 
 export class LinuxDesktop extends EventEmitter {
@@ -190,6 +198,29 @@ export class LinuxDesktop extends EventEmitter {
       .catch(error=>{this.kwinAsk=undefined;throw error;});
   }
   caps(){return capsLock();}
+  usesIBus(){return ibusSet();}
+  // The input method active in the target: 'ibus', 'other' (fcitx, an on-screen keyboard) or '' (KWin has none set, or
+  // no text field is in use). It takes every typed key and sends it back later, with the modifiers it last heard of.
+  // KWin's own Shift for a typed capital or "?" lasts one key call and is gone before that key comes back, so the letter
+  // arrives small and the next ones shifted ("In our" as "iN OUR", "," as "<"). IBus therefore inserts the text itself
+  // (src/platform/ibus.mjs). For any other, typing presses Shift as a key of its own around each run of shifted
+  // characters, as a keyboard does, and waits SHIFT_WAIT ms after each Shift change for the input method to catch up.
+  async inputMethod(){
+    // available: KWin has an input method set (only that one may take keys). active alone is true for any focused text field.
+    for(const property of ['available','active'])if(!(await this.ask('org.kde.KWin','/VirtualKeyboard','org.freedesktop.DBus.Properties','Get','ss',['org.kde.kwin.VirtualKeyboard',property])).value)return '';
+    return this.usesIBus()?'ibus':'other';
+  }
+  ask(destination,path,iface,member,signature,body){return within(this.bus.call(new dbus.Message({destination,path,interface:iface,member,signature,body})),LIMIT).then(reply=>reply.body[0]);}
+  // shortcut: which characters need Shift is known for the US layout only; with another layout typing is refused while
+  // an input method other than IBus is active. Upgrade with an xkb keymap lookup if users ask.
+  async plainUS(){
+    // KWin lists (short name, the user's label, xkb description) per layout: only the description tells plain US from
+    // its variants ("English (US, intl., with dead keys)"). KWin translates it, so a desktop in another language is refused.
+    const layouts=['org.kde.keyboard','/Layouts','org.kde.KeyboardLayouts'],layout=(await this.ask(...layouts,'getLayoutsList'))[await this.ask(...layouts,'getLayout')];
+    return layout?.[2]==='English (US)';
+  }
+  // At quit: IBus gets the user's input source back.
+  async leaveIBus(){const ibus=this.ibus;this.ibus=undefined;await ibus?.leave();}
   // Types text into the target through the portal, one keysym down and up per character, the clipboard untouched.
   // KWin's fake input keeps the modifiers the user holds, so a typed v while Ctrl is down arrives as Ctrl+V; any key
   // may be a modifier (Caps Lock as Ctrl), so every key counts. Refused before the first key: KWin before 6.6.6
@@ -201,12 +232,13 @@ export class LinuxDesktop extends EventEmitter {
   // combines with that one key (README). The target is checked before the first key, every CHECK_EVERY characters and
   // after the last; a change, a silent KWin or Cancel stops at once, and the error says how far typing got. Caps Lock on
   // (LED): ASCII letters go out inverted, so they arrive as written.
+  // IBus on in the target's text field: no keys; IBus inserts the text itself (src/platform/ibus.mjs), COMMIT characters
+  // at a time, each after the same checks.
   async type(text,context={},blocked=()=>false,signal,before){
     const chars=[...typable(text)],cancelled=abortion(signal),wait=ms=>Promise.race([new Promise(resolve=>setTimeout(resolve,ms)),cancelled]);
     const unknown=()=>{const names=[...this.keys?.unreadable??[]].join(', ');return new Error(`NutType cannot read every keyboard or device with a Ctrl, Alt, Shift or Super key${names?` (${names})`:''}, so typing could run shortcuts. Transcript saved; use Copy.`);};
     const HELD='A key is held, or NutType cannot tell yet, so typing could run shortcuts. Transcript saved; use Copy.';
     const PRESSED='A key was pressed before typing began, so typing could run shortcuts. Transcript saved; use Copy.';
-    if(chars.some(c=>c.codePointAt(0)>0xffff))throw new Error('NutType cannot type emoji or other characters beyond U+FFFF on KDE. Transcript saved; use Copy.');
     // Each read may run a shortcut: Escape there (Cancel) wins over the key it pressed.
     const read=full=>{const now=this.keyState(full);if(signal?.aborted)throw new Error('Cancelled.');return now;};
     // Read before the first wait, so a key pressed during any wait counts (Ctrl+A or Tab there moves the selection or
@@ -222,8 +254,20 @@ export class LinuxDesktop extends EventEmitter {
       const now=read();if(!now)throw unknown();if(now.presses!==first.presses)throw new Error(PRESSED);if(!now.held)break;
       if(performance.now()>end)throw new Error(HELD);
     }
-    const now=await this.target(context,blocked,signal,cancelled,LIMIT);
+    // Asked before the target check and the last key read, so a key pressed while KWin answers still counts.
+    // Through an input method other than IBus, characters the layout lacks (é, —, curly quotes) never arrive: KWin's one-key keymap for
+    // them is gone before the key comes back. Refused, not typed with holes.
     const ascii=chars.every(c=>c>=' '&&c<='~');
+    const refuse=(text,reason)=>{throw Object.assign(new Error(`${text} Transcript saved; use Copy.`),{reason});};
+    const method=()=>Promise.race([(async()=>{
+      const via=await this.inputMethod();if(via!=='other')return via;
+      if(!await this.plainUS())refuse('An input method is active and the keyboard layout is not English (US), so NutType cannot type capitals or punctuation right here.','an input method is active and the keyboard layout is not English (US)');
+      if(!ascii)refuse('An input method is active, and through it NutType can type plain ASCII only (no accents, dashes or curly quotes).','an input method is active, which takes plain ASCII only');
+      return via;
+    })(),cancelled]).catch(error=>{if(signal?.aborted||error.reason)throw error;refuse(`NutType cannot tell whether an input method is active (KWin: ${error.message}).`,'KWin did not say whether an input method is active');});
+    let im=await method(),shift=false;
+    if(im!=='ibus'&&chars.some(c=>c.codePointAt(0)>0xffff))throw new Error('NutType cannot type emoji or other characters beyond U+FFFF on KDE. Transcript saved; use Copy.');
+    const now=await this.target(context,blocked,signal,cancelled,LIMIT);
     if(now?.x11&&!ascii)throw new Error('This app runs under XWayland, which takes plain ASCII typing only. Transcript saved; use Copy.');
     if(!this.remoteSession)throw new Error('Enable desktop input permission in Settings, or use Copy transcript.');
     const start=read(true);if(!start)throw unknown();if(start.presses!==first.presses)throw new Error(PRESSED);if(start.held)throw new Error(HELD);
@@ -232,24 +276,63 @@ export class LinuxDesktop extends EventEmitter {
     const stop=reason=>new Error(reason==='Cancelled.'?reason:`Stopped: ${reason} after ${n} characters. Transcript saved.`);
     const pressed=full=>{const now=this.keyState(full);return !now||now.held||now.presses!==first.presses;};
     const COMBINED='a key you pressed may have combined with the typed text';
+    const CAME_ON='an input method came on, so the last characters may be wrong,';
+    if(im==='ibus'){
+      await (this.ibus??=joinIBus()).insert(async(commit,holds)=>{
+        while(n<chars.length){
+          const halt=reason=>n?stop(reason):new Error(`Not inserted: ${reason}. Transcript saved; use Copy.`);
+          // IBus drops text without a word when no text field has the focus or another source is on.
+          if(await this.inputMethod().catch(()=>'')!=='ibus')throw halt('the text field lost focus');
+          if(!await holds())throw halt('the input source changed');
+          try{await this.target(context,blocked,signal,cancelled,LIMIT);}catch(error){throw signal?.aborted?stop('Cancelled.'):n?stop('target changed'):error;}
+          // The user may take the permission back during any of these waits.
+          if(!this.remoteSession)throw halt('desktop input permission is off');
+          const now=pressed(true);if(signal?.aborted)throw stop('Cancelled.');if(now)throw n?stop('a key was pressed'):new Error(PRESSED);
+          const part=chars.slice(n,n+COMMIT);commit(part.join(''));n+=part.length;
+        }
+      });
+      // Again after the last part: a focus lost just before it means IBus dropped it.
+      if(await this.inputMethod().catch(()=>'')!=='ibus'&&!signal?.aborted)throw new Error('The text field lost focus while NutType inserted text, so some may be missing. Transcript saved.');
+    }
+    // Shift as a key (input method other than IBus active): down before a run of shifted characters, up after it. True when it changed
+    // and waited: the target and the keys are then checked again before the next key. The flag clears only once the
+    // release went out, so a failed release is sent again at the end.
+    const setShift=async down=>{if(shift===down)return false;shift=true;await key(SHIFT,down?1:0);shift=down;await wait(SHIFT_WAIT);return true;};
+    // The read may run Escape (Cancel): no key goes out after it, and Cancel wins over the press.
+    const guard=full=>{const combined=pressed(full);if(signal?.aborted)throw stop('Cancelled.');if(combined)throw stop(COMBINED);};
+    const failed=error=>stop(signal?.aborted?'Cancelled.':error.reason??`desktop input ${error.message}`);
+    try{
     for(;n<chars.length;n++){
-      if(n&&n%CHECK_EVERY===0){
-        try{await this.target(context,blocked,signal,cancelled,LIMIT);}catch{throw stop(signal?.aborted?'Cancelled.':'target changed');}
-        caps=this.caps();
-      }
-      // The read may run Escape (Cancel): no key goes out after it, and Cancel wins over the press.
-      const combined=pressed(n%CHECK_EVERY===0);
-      if(signal?.aborted)throw stop('Cancelled.');
-      if(combined)throw stop(COMBINED);
-      const sym=keysym((caps?flip(chars[n]):chars[n]).codePointAt(0));
+      // Every wait first (Shift up, the input method, Shift for this character), then the target, then the keys: nothing
+      // is awaited between the key read and the key it guards.
+      let check=n>0&&n%CHECK_EVERY===0;
+      // An input method that came on since the last check may have changed those characters. One that went off: plain keys.
+      try{if(check){
+        await setShift(false);const now=await method();if(now&&now!==im)throw Object.assign(new Error(),{reason:CAME_ON});
+        im=now;caps=this.caps();
+      }}catch(error){throw failed(error);}
+      const c=caps?flip(chars[n]):chars[n],sym=keysym(c.codePointAt(0));
+      // Shift goes down only with no key held and no Cancel, as a character does (Ctrl+Shift may be a shortcut).
+      const down=!!im&&US_SHIFTED.test(c);if(down&&!shift)guard(n%CHECK_EVERY===0);
+      try{if(await setShift(down))check=true;}catch(error){throw failed(error);}
+      if(check)try{await this.target(context,blocked,signal,cancelled,LIMIT);}catch{throw stop(signal?.aborted?'Cancelled.':'target changed');}
+      guard(n%CHECK_EVERY===0);
       // A key that failed may still be down (or arrive late): released, limited too.
       try{await key(sym,1);}catch(error){await key(sym,0).catch(()=>{});throw stop(`desktop input ${error.message}`);}
       try{await key(sym,0);}catch(error){n++;throw stop(`desktop input ${error.message}`);}
     }
+    // Every character is out: Shift goes up and the input method catches up whatever Cancel says.
+    if(shift){try{await key(SHIFT,0);}catch(error){throw stop(`desktop input ${error.message}`);}shift=false;await new Promise(resolve=>setTimeout(resolve,SHIFT_WAIT));}
+    // Shift never stays down, whatever stopped the typing: the release is tried twice, and a Shift that may still be
+    // down is the error the user gets. After Cancel the caller reports only the cancel, so it goes out as a warning too.
+    }finally{if(shift)await key(SHIFT,0).catch(()=>key(SHIFT,0)).catch(()=>{const stuck='NutType could not release Shift. Press and release Shift yourself.';if(signal?.aborted)this.emit('warning',stuck);throw new Error(`${stuck} Transcript saved.`);});}
     // Once more after the last key (KWin's answer first, so it has applied the keys): focus that moved or a key
     // pressed during the last characters is reported, not hidden. Cancel now changes nothing (every key is out).
     try{await this.target(context,blocked,signal,cancelled,LIMIT);}catch{if(!signal?.aborted)throw stop('target changed');}
+    if(im==='ibus')return;
     if(pressed(true)&&!signal?.aborted)throw stop(COMBINED);
+    const end=await this.inputMethod().catch(()=>'unknown');
+    if(end&&end!==im&&!signal?.aborted)throw stop(end==='unknown'?'KWin did not say whether an input method came on, so the last characters may be wrong,':CAME_ON);
   }
   async bind(bindings){if(this.keys){this.keys.bind(bindings);return true;}throw new Error(holds(bindings)?ACCESS:'Restart NutType after changing Linux portal shortcuts.');}
   async close(){

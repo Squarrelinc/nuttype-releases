@@ -92,8 +92,8 @@ function busOf(answer,{mute=()=>false}={}){
   return bus;
 }
 
-test('kwinDock loads, runs and unloads its own named script in order, and removes the file',async()=>{
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-kwin-')),file=path.join(dir,'kwin-dock.js'),calls=[];
+test('kwinDock loads, runs and unloads its own named script in order, and removes the file',async t=>{
+  const file=scratch(t),calls=[];
   const bus=busOf(async message=>{calls.push([message.path,message.member,...message.body]);if(message.member!=='unloadScript')assert.ok(fs.existsSync(file));return {body:message.member==='loadScript'?[7]:[true]};});
   const kwin=kwinDock({file,pid:99,bus});
   await Promise.all([kwin.set(true),kwin.set(true)]);
@@ -101,7 +101,6 @@ test('kwinDock loads, runs and unloads its own named script in order, and remove
   assert.deepEqual(calls,[['/Scripting','unloadScript','nuttype-dock-99'],['/Scripting','loadScript',file,'nuttype-dock-99'],['/Scripting','start']]);
   calls.length=0;await kwin.set(false);
   assert.deepEqual(calls,[['/Scripting','unloadScript','nuttype-dock-99']]);assert.equal(kwin.loaded,false);assert.equal(fs.existsSync(file),false);
-  fs.rmSync(dir,{recursive:true,force:true});
 });
 
 const scratch=t=>{const dir=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-kwin-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return path.join(dir,'kwin-dock.js');};
@@ -189,7 +188,8 @@ test('kwinDock holdQuit: once, unloads after a pending load, and quits by the de
   const slow=busOf(async message=>{calls.push(message.member);if(message.member==='start')await gate;return {body:message.member==='loadScript'?[3]:[true]};});
   let kwin=kwinDock({file,pid:6,bus:slow});const loading=kwin.set(true);
   const first=event();assert.equal(kwin.holdQuit(first,{quit:()=>quits++}),true);assert.equal(first.prevented,true);
-  await new Promise(resolve=>setTimeout(resolve,10));release();await loading;await new Promise(resolve=>setTimeout(resolve,10));
+  const again=event();assert.equal(kwin.holdQuit(again,{quit:()=>quits++}),true);assert.equal(again.prevented,true,'a second quit waits for the first');
+  await new Promise(resolve=>setTimeout(resolve,10));assert.equal(quits,0);release();await loading;await new Promise(resolve=>setTimeout(resolve,10));
   assert.deepEqual(calls,['unloadScript','loadScript','start','unloadScript']);assert.equal(quits,1);assert.equal(fs.existsSync(file),false);
   const second=event();assert.equal(kwin.holdQuit(second,{quit:()=>quits++}),false);assert.equal(second.prevented,false);
   // Stalled KWin: quit still goes ahead at the deadline, once.

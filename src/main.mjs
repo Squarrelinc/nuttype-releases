@@ -216,6 +216,7 @@ function clipboardTurn(work){let tail;clipboardPending++;const run=clipboardChai
 // Rejects once signal aborts: Cancel never waits on a stalled clipboard check.
 function cancelled(signal){return new Promise((_,reject)=>{const stop=()=>reject(new Error('Cancelled.'));if(signal?.aborted)stop();else signal?.addEventListener('abort',stop,{once:true});});}
 // A clipboard cleanup failure is shown whoever owns the status now; when nothing does, on the controls bar too.
+// Also for the user's IBus input source, left changed after Cancel.
 function clipboardTrouble(message){send('nuttype:error',message);if(status.phase==='idle'){raised=true;setStatus('idle',message);}}
 // The paste clipboard: Electron's. KDE Wayland types instead (desktop.types), so it has none.
 const electronClipboard={
@@ -248,7 +249,8 @@ async function insertText(text,context,signal,onPasted,keys=keysNow()){
     if(signal?.aborted)throw new Error('Cancelled.');
     if(desktop.types){
       desktop.inputReady(); // again: the grant may have been revoked while this paste waited for its turn
-      await desktop.type(text,context,target=>!!target&&isSensitive(target,store.state.settings),signal,keys);
+      try{await desktop.type(text,context,target=>!!target&&isSensitive(target,store.state.settings),signal,keys);}
+      catch(error){if(signal?.aborted&&error.trouble)clipboardTrouble(error.trouble.trim());throw error;}
       onPasted?.();return;
     }
     const board=electronClipboard;
@@ -831,7 +833,7 @@ else{
     tray.setContextMenu(Menu.buildFromTemplate([{label:'Open NutType',click:()=>showHub()},{label:'Start / stop dictation',click:()=>shortcut('toggle',true)},{label:'Scratchpad',click:()=>showHub('scratchpad')},{type:'separator'},{label:'Quit',click:()=>{app.isQuitting=true;app.quit();}}]));tray.on('click',()=>showHub());
     }
     speech.on('status',message=>{if(status.phase==='processing')setStatus('processing',message);});
-    if(!testMode){try{desktop=await createDesktop(bindings(),{activeWindow:kwin?.query,persist:!!kwin,tokenFile:path.join(dataRoot(),'linux-input.json')});desktop.on('pressed',action=>shortcut(action,true));desktop.on('released',action=>shortcut(action,false));desktop.on('cancelled',holdCancelled);desktop.on('warning',message=>send('nuttype:error',message));if(desktop.notice)send('nuttype:error',desktop.notice);}catch(error){send('nuttype:error',`Native shortcuts unavailable: ${error.message}`);}}
+    if(!testMode){try{desktop=await createDesktop(bindings(),{activeWindow:kwin?.query,persist:!!kwin,tokenFile:path.join(dataRoot(),'linux-input.json')});desktop.on('pressed',action=>shortcut(action,true));desktop.on('released',action=>shortcut(action,false));desktop.on('cancelled',holdCancelled);desktop.on('warning',clipboardTrouble);if(desktop.notice)send('nuttype:error',desktop.notice);}catch(error){send('nuttype:error',`Native shortcuts unavailable: ${error.message}`);}}
     await relayHost.transition();broadcast();
     sconnect.start();
     // In-app update: released Windows portable exe and Linux AppImage only. The launcher path stays the same after a swap.
@@ -847,6 +849,6 @@ app.on('before-quit',event=>{if(clipboardQuit==='waiting'){event.preventDefault(
   if(clipboardPending&&!clipboardQuit){event.preventDefault();clipboardQuit='waiting';let timer;Promise.race([clipboardChain,new Promise(resolve=>{timer=setTimeout(resolve,10000);})]).then(()=>{clearTimeout(timer);clipboardQuit='done';app.quit();});return;}
   if(sconnect?.holdQuit(event,app))return;
   // The dock's KWin script unloads before NutType exits; KWin is given 2 s at most, once.
-  if(kwin?.holdQuit(event,app))return;
+  if(kwin?.holdQuit(event,app,2000,async()=>desktop?.leaveIBus?.()))return;
   app.isQuitting=true;relayHost?.quit();desktop?.close();speech.close();globalShortcut.unregisterAll();});
 app.on('window-all-closed',()=>{if(testMode)app.quit();});

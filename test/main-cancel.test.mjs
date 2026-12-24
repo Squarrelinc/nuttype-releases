@@ -53,8 +53,8 @@ const pastingStore = () => ({ state: { settings: { autoPaste: true, historyDays:
 // bus only to show that a paste never calls it. Caps Lock off, a keyboard with no modifier pressed.
 const linuxDesktop = (keys, activeWindow = async () => EDITOR, onKey = () => {}, klipper = fakeKlipper()) => Object.assign(Object.create(LinuxDesktop.prototype), {
   remoteSession: '/session/1', activeWindow, caps: () => false, keys: { keyState: () => ({ held: false, presses: 0 }) }, remote: { NotifyKeyboardKeysym: async (_s, _o, sym, down) => { keys.push([sym, down]); onKey(sym, down); } },
-  // KWin answers its version (typing beyond ASCII asks); everything else on the bus is Klipper's.
-  bus: { call: message => message.member === 'supportInformation' ? Promise.resolve({ body: ['KWin version: 6.8.3\n'] }) : klipper.call(message), klipper },
+  // KWin answers its version (typing beyond ASCII asks) and its input method switch (off); everything else on the bus is Klipper's.
+  bus: { call: message => message.member === 'supportInformation' ? Promise.resolve({ body: ['KWin version: 6.8.3\n'] }) : message.path === '/VirtualKeyboard' ? Promise.resolve({ body: [{ value: false }] }) : klipper.call(message), klipper },
 });
 // The text the keys typed: one character per key-down.
 const typedOf = keys => keys.filter(([, down]) => down).map(([sym]) => String.fromCodePoint(sym >= 0x01000000 ? sym - 0x01000000 : sym)).join('');
@@ -78,6 +78,19 @@ test('Cancel during the pre-typing KWin check: no key, status stays Cancelled.',
   assert.deepEqual(keys, []);
   assert.equal(main.status.message, 'Cancelled.');
   assert.equal(sent.filter(([channel]) => channel === 'nuttype:result').length, 0, 'no stale result on the bar');
+});
+
+test('Cancel while IBus inserts, and IBus does not switch back: the user still hears about the input source', async t => {
+  globalThis.cancelTestDir = tmpDir(t);
+  const keys = [], sent = [], started = Promise.withResolvers(), gate = Promise.withResolvers();
+  const desktop = Object.assign(linuxDesktop(keys), { inputMethod: async () => 'ibus', ibus: { insert: async () => { started.resolve(); await gate.promise; throw Object.assign(new Error('Cancelled. Check your input source.'), { trouble: ' Check your input source.' }); } } });
+  const id = main.sequence;
+  main.setup({ desktop, store: pastingStore(), hub: windowOf(sent), overlay: windowOf(sent), consent: { cloudFor: () => undefined }, recording: { id, destination: 'external', mode: 'dictation', context: target } });
+  const finishing = main.finishRecording({ id, audio: {} });
+  await started.promise; await main.cancel(); assert.equal(main.status.message, 'Cancelled.');
+  gate.resolve(); assert.deepEqual(await finishing, { cancelled: true });
+  assert.equal(main.status.message, 'Check your input source.'); assert.ok(sent.some(([channel, data]) => channel === 'nuttype:error' && data === 'Check your input source.'));
+  assert.deepEqual(keys, []);
 });
 
 test('Cancel after the keys went out (twice, controls reopened): the typing stands, Undo kept, nothing stale', async t => {

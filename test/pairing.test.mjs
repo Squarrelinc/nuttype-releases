@@ -129,7 +129,7 @@ test('R7 relay routes: no token needed for pairing only; limits; absent pairing 
   const pairing = new Pairing({ addDevice: () => 'T'.repeat(43), deviceExists: () => true, live: listener => listener === server, grant: () => 'g', generation: () => 1 });
   server = await startRelay({ store, speech: {}, port: 0, pairing });
   const bare = await startRelay({ store, speech: {}, port: 0 });
-  t.after(() => { server.close(); bare.close(); });
+  t.after(() => { server.close(); bare.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const post = (srv, route, body, type = 'application/json') => fetch(`http://127.0.0.1:${srv.address().port}${route}`, { method: 'POST', headers: { 'Content-Type': type }, body: typeof body === 'string' ? body : JSON.stringify(body) });
   const made = pairing.invite('https://h.example.ts.net:1'), secret = new URL(made.link.replace('com.squarrel.nuttype://', 'https://x/')).searchParams.get('s');
   const v = verifier();

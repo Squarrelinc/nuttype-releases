@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LinuxDesktop, keysym, typable, capsLock, klipperBoard, stickyKeys } from '../src/platform/linux.mjs';
+import { LinuxDesktop, keysym, typable, capsLock, klipperBoard, stickyKeys, ibusSet } from '../src/platform/linux.mjs';
 import { kwinDock } from '../src/platform/kwin.mjs';
 import { KeyMonitor, EVENT_SIZE } from '../src/platform/keyboard.mjs';
 import { fakeWindow, queryBus } from './kwin-fakes.mjs';
@@ -25,7 +25,13 @@ function desktopWith(fields,kwin='6.8.3'){
   const desktop=Object.assign(Object.create(LinuxDesktop.prototype),{closed:[]},fields);
   desktop.signals=new EventEmitter();desktop.versionAsks=0;
   desktop.bus={getProxyObject:async(_name,handle)=>({getInterface:()=>({Close:async()=>{desktop.closed.push(handle);},on:(name,listener)=>desktop.signals.on(`${handle} ${name}`,listener)})}),
-    call:async message=>{assert.equal(message.member,'supportInformation');desktop.versionAsks++;if(!kwin)throw new Error('no answer');return {body:[`Version\n=======\nKWin version: ${kwin}\nQt Version: 6.10.1\n`]};}};
+    call:async message=>{
+      // An input method (desktop.im: true, 'fail' when KWin does not answer) and the layout in use (desktop.layout).
+      // desktop.im 'field': a text field has focus (active) but KWin has no input method set (not available).
+      if(message.path==='/VirtualKeyboard'){assert.deepEqual([message.member,...message.body.slice(0,1)],['Get','org.kde.kwin.VirtualKeyboard']);if(desktop.im==='fail')throw new Error('no answer');
+        return {body:[{value:message.body[1]==='available'?!!desktop.im&&desktop.im!=='field':message.body[1]==='active'&&!!desktop.im}]};}
+      if(message.path==='/Layouts')return {body:[message.member==='getLayout'?1:[['de','','German'],desktop.layout??['us','','English (US)']]]};
+      assert.equal(message.member,'supportInformation');desktop.versionAsks++;if(!kwin)throw new Error('no answer');return {body:[`Version\n=======\nKWin version: ${kwin}\nQt Version: 6.10.1\n`]};}};
   return desktop;
 }
 const EDITOR={id:'{0b3e6c1a-1111-4222-8333-444455556666}',pid:5,app:'org.example.Editor',title:'notes.txt'};
@@ -52,10 +58,10 @@ function keyboard(emit=()=>{},bindings={},quiet=0){
 // KDE typing fake: activeWindow asks "KWin" (here: the variable) each time and counts the asks; sent records every
 // [keysym, down] through the portal; onKey may move focus, abort or press a key (press). keyboard false: none readable.
 // No session bus and no keycode method: any clipboard call or Ctrl+V would throw.
-function typist(state,{onKey=()=>{},caps=false,keyboard:readable=true,emit,bindings,quiet,kwin}={}){
+function typist(state,{onKey=()=>{},caps=false,keyboard:readable=true,emit,bindings,quiet,kwin,inputMethod}={}){
   const sent=[],{monitor,press,raw,node,unplug}=readable?keyboard(emit,bindings,quiet):{};state.queries=0;
   const desktop=desktopWith({activeWindow:async()=>{state.queries++;if(state.fail)throw new Error('KWin did not answer.');return state.active;},remoteSession:'/session/1',
-    keys:monitor,caps:()=>caps,remote:{NotifyKeyboardKeysym:async(_s,_o,sym,down)=>{sent.push([sym,down]);onKey(sym,down,sent,press);}}},kwin);
+    ...inputMethod&&{inputMethod},usesIBus:()=>false,keys:monitor,caps:()=>caps,remote:{NotifyKeyboardKeysym:async(_s,_o,sym,down)=>{sent.push([sym,down]);onKey(sym,down,sent,press);}}},kwin);
   return {desktop,sent,press,raw,node,unplug,monitor};
 }
 // The text the keysyms type: one character per key-down.
@@ -263,7 +269,7 @@ test('KDE typing: KWin before 6.6.6 types wrong or missing characters (6.4: a US
 
 test('KDE typing: focus that moves while KWin is slow to give its version sends no key (every wait comes before the target check)',async()=>{
   const state={active:EDITOR},{desktop,sent}=typist(state),call=desktop.bus.call;
-  let answer;desktop.bus.call=message=>new Promise(resolve=>{answer=()=>resolve(call(message));});
+  let answer;desktop.bus.call=message=>message.member==='supportInformation'?new Promise(resolve=>{answer=()=>resolve(call(message));}):call(message);
   const typing=desktop.type('café',{window:EDITOR.id});
   await new Promise(resolve=>setTimeout(resolve,50));state.active=CHAT;answer();
   await assert.rejects(typing,/^Error: Target changed\. Transcript saved\.$/);assert.deepEqual(sent,[]);
@@ -306,6 +312,57 @@ test('KDE typing: an Escape read by the modifier check (Cancel) sends no further
     onKey:(_sym,down,all,press)=>{if(!down&&downs(all)===1)press(ESC);}});
   await assert.rejects(desktop.type('av',{window:EDITOR.id},()=>false,abort.signal),/^Error: Cancelled\.$/);
   assert.equal(typedOf(sent),'a');
+});
+
+// ibus: what NutType commits, in a fake that runs work as IBus does; onCommit may move focus, abort or press a key.
+function ibusTypist(state,onCommit=()=>{}){
+  const commits=[],t=typist(state,{inputMethod:async()=>state.im??'ibus'});
+  t.desktop.ibus={insert:async work=>work(text=>{commits.push(text);onCommit(commits.length,t.press);},async()=>!state.switched),leave:async()=>{commits.push('left');}};
+  return {...t,commits};
+}
+test('KDE typing with IBus on: IBus inserts the text, emoji included, in parts of 500 characters; no key goes out',async()=>{
+  const state={active:EDITOR},{desktop,sent,commits}=ibusTypist(state),long='Don’t 你好 👍 '.repeat(100).trim();
+  await desktop.type(`Hi,\n${long}`,{window:EDITOR.id});
+  assert.equal(commits.join(''),`Hi, ${long}`);assert.deepEqual(commits.map(part=>[...part].length),[500,500,[...`Hi, ${long}`].length-1000]);
+  assert.ok(commits.every(part=>Buffer.byteLength(part)<4000),'fits a Wayland message');
+  assert.deepEqual(sent,[]);assert.equal(state.queries,5,'before the first key check, before each part and after the last');
+  await desktop.leaveIBus();assert.equal(commits.at(-1),'left');assert.equal(desktop.ibus,undefined);
+});
+
+test('KDE typing with IBus on: a changed target, a key press or Cancel stops before the next part and says how far it got',async()=>{
+  const text='a'.repeat(900),STOP=reason=>new RegExp(`^Error: Stopped: ${reason} after 500 characters\\. Transcript saved\\.$`);
+  let run=ibusTypist({active:CHAT});await assert.rejects(run.desktop.type(text,{window:EDITOR.id}),/^Error: Target changed\. Transcript saved\.$/);assert.deepEqual(run.commits,[]);
+  const state={active:EDITOR};run=ibusTypist(state,()=>{state.active=CHAT;});await assert.rejects(run.desktop.type(text,{window:EDITOR.id}),STOP('target changed'));assert.equal(run.commits.length,1);
+  run=ibusTypist({active:EDITOR},(_n,press)=>{press(KEY_A);press(KEY_A,0);});await assert.rejects(run.desktop.type(text,{window:EDITOR.id}),STOP('a key was pressed'));assert.equal(run.commits.length,1);
+  for(const [change,reason] of [[{im:''},'the text field lost focus'],[{switched:true},'the input source changed']]){
+    const s={active:EDITOR};run=ibusTypist(s,()=>Object.assign(s,change));await assert.rejects(run.desktop.type(text,{window:EDITOR.id}),STOP(reason));assert.equal(run.commits.length,1);
+  }
+  run=ibusTypist({active:EDITOR},()=>{run.desktop.remoteSession=undefined;});await assert.rejects(run.desktop.type(text,{window:EDITOR.id}),STOP('desktop input permission is off'));assert.equal(run.commits.length,1);
+  const last={active:EDITOR};run=ibusTypist(last,()=>{last.im='';});await assert.rejects(run.desktop.type('short',{window:EDITOR.id}),/^Error: The text field lost focus while NutType inserted text, so some may be missing\. Transcript saved\.$/);
+  const abort=new AbortController();run=ibusTypist({active:EDITOR},()=>abort.abort());await assert.rejects(run.desktop.type(text,{window:EDITOR.id},()=>false,abort.signal),/^Error: Cancelled\.$/);assert.equal(run.commits.length,1);
+});
+
+test('KDE typing: an input method that comes on before the first key is used; one that comes on mid-text or at the end stops typing and says so',async()=>{
+  // It comes on while NutType waits for a held key.
+  let on='';const held=typist({active:EDITOR},{inputMethod:async()=>on}),commits=[];held.desktop.ibus={insert:async work=>work(text=>commits.push(text),async()=>true)};
+  held.press(KEY_A);const wait=held.desktop.type('Hello',{window:EDITOR.id});setTimeout(()=>{on='ibus';held.press(KEY_A,0);},60);await wait;assert.deepEqual([commits,held.sent],[['Hello'],[]]);
+  for(const [came,length,after,first=''] of [['ibus',50,20],['other',50,20],['ibus',5,5],['other',5,5],['ibus',5,5,'other']]){
+    let asks=0;const {desktop,sent}=typist({active:EDITOR},{inputMethod:async()=>asks++?came:first});
+    await assert.rejects(desktop.type('a'.repeat(length),{window:EDITOR.id}),new RegExp(`^Error: Stopped: an input method came on, so the last characters may be wrong, after ${after} characters\\. Transcript saved\\.$`));assert.equal(typedOf(sent).length,after);
+  }
+  let asks=0;const {desktop}=typist({active:EDITOR},{inputMethod:async()=>{if(asks++)throw new Error('no answer');return '';}});
+  await assert.rejects(desktop.type('Hello',{window:EDITOR.id}),/^Error: Stopped: KWin did not say whether an input method came on, so the last characters may be wrong, after 5 characters\. Transcript saved\.$/);
+});
+
+test('input method: only while KWin has one running and on in a text field; IBus told apart by KDE settings',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-kwinrc-')),user=path.join(root,'u'),system=path.join(root,'s');t.after(()=>fs.rmSync(root,{recursive:true,force:true}));fs.mkdirSync(user);fs.mkdirSync(system);
+  const env={XDG_CONFIG_HOME:user,XDG_CONFIG_DIRS:system},write=(dir,value)=>fs.writeFileSync(path.join(dir,'kwinrc'),`[Wayland]\nInputMethod${value}\n[Xwayland]\nInputMethod=ibus\n`);
+  assert.equal(ibusSet(env),false);
+  write(system,'[$e]=/usr/share/applications/org.freedesktop.IBus.Panel.Wayland.Gtk3.desktop');assert.equal(ibusSet(env),true);
+  write(user,'=/usr/share/applications/org.fcitx.Fcitx5.desktop');assert.equal(ibusSet(env),false);
+  const desktop=desktopWith({usesIBus:()=>ibusSet(env)}),on={available:true,active:true};desktop.bus.call=async({member,body})=>{assert.equal(member,'Get');return {body:[{value:on[body[1]]}]};};
+  assert.equal(await desktop.inputMethod(),'other');write(user,'=ibus.desktop');assert.equal(await desktop.inputMethod(),'ibus');
+  for(const off of ['available','active']){on[off]=false;assert.equal(await desktop.inputMethod(),'',off);on[off]=true;}
 });
 
 test('KDE typing: Caps Lock on (LED) sends ASCII letters inverted, so they arrive as written; other characters unchanged',async()=>{
@@ -487,4 +544,82 @@ test('Off KDE (no KWin): Ctrl+V through the portal; a key call that never answer
   }
   const calls=[],desktop=desktopWith({remoteSession:'/session/1',remote:{NotifyKeyboardKeycode:async(_s,_o,code,down)=>{calls.push([code,down]);}}});
   await desktop.paste({window:'wayland-focus'});assert.deepEqual(calls,[[29,1],[47,1],[47,0],[29,0]]);
+});
+
+test('KDE typing through an input method: Shift is a key of its own around each run of shifted characters, and never stays down',async()=>{
+  const SHIFT_KEY=0xffe1,text='In our BIO, is it REALLY ok? Yes: step-by-step!',plain=sent=>sent.filter(([sym])=>sym!==SHIFT_KEY);
+  // Each key-down with the Shift state it goes out under.
+  const shifted=sent=>{let on=false;const out=[];for(const [sym,down] of sent){if(sym===SHIFT_KEY)on=!!down;else if(down)out.push([String.fromCodePoint(sym),on]);}return out;};
+  let {desktop,sent}=typist({active:EDITOR});desktop.im=true;
+  await desktop.type(text,{window:EDITOR.id});
+  assert.equal(typedOf(plain(sent)),text);
+  assert.deepEqual(shifted(sent),[...text].map(c=>[c,/[A-Z?:!]/.test(c)]));
+  // One Shift press for "BIO"; two for "REALLY", which the check at 20 characters splits (Shift is up for every check).
+  assert.equal(sent.filter(([sym,down])=>sym===SHIFT_KEY&&down).length,8);assert.deepEqual(sent.at(-1),[SHIFT_KEY,0]);
+  // No input method: no Shift key at all (KWin shifts each key itself).
+  ({desktop,sent}=typist({active:EDITOR}));await desktop.type(text,{window:EDITOR.id});assert.deepEqual(plain(sent),sent);assert.equal(typedOf(sent),text);
+  // Caps Lock on: the inverted letter decides ("i" for "I" needs no Shift, "N" for "n" does).
+  ({desktop,sent}=typist({active:EDITOR},{caps:true}));desktop.im=true;await desktop.type('In?',{window:EDITOR.id});
+  assert.deepEqual(shifted(sent),[['i',false],['N',true],['?',true]]);
+  // Typing stops while Shift is down (focus moves): Shift goes up.
+  const state={active:EDITOR};({desktop,sent}=typist(state,{onKey:(sym,down,all)=>{if(down&&sym!==SHIFT_KEY&&downs(plain(all))===25)state.active=CHAT;}}));desktop.im=true;
+  await assert.rejects(desktop.type('A'.repeat(60),{window:EDITOR.id}),/Stopped: target changed after 40 characters/);
+  assert.equal(sent.filter(([sym])=>sym===SHIFT_KEY).length%2,0);assert.deepEqual(sent.at(-1),[SHIFT_KEY,0]);
+  // Another layout, also a US variant (KWin's second field is the user's label, not the variant): refused before the first key.
+  for(const layout of [['us','','English (US, intl., with dead keys)'],['us','','English (Dvorak)'],['de','','German']]){
+    ({desktop,sent}=typist({active:EDITOR}));desktop.im=true;desktop.layout=layout;
+    await assert.rejects(desktop.type(text,{window:EDITOR.id}),/layout is not English \(US\).*use Copy/);assert.equal(sent.length,0);
+  }
+  // Plain US under the user's own label, or with no short name: typed.
+  for(const layout of [['us','US','English (US)'],['','','English (US)']]){
+    ({desktop,sent}=typist({active:EDITOR}));desktop.im=true;desktop.layout=layout;await desktop.type('Ok',{window:EDITOR.id});assert.equal(typedOf(plain(sent)),'Ok');
+  }
+  // Characters outside the layout never arrive through an input method: refused before the first key. Without one: typed.
+  ({desktop,sent}=typist({active:EDITOR}));desktop.im=true;
+  await assert.rejects(desktop.type('Café — ok',{window:EDITOR.id}),/input method is active.*plain ASCII only.*use Copy/);assert.equal(sent.length,0);
+  ({desktop,sent}=typist({active:EDITOR}));await desktop.type('Café — ok',{window:EDITOR.id});assert.equal(typedOf(sent),'Café — ok');
+  // KWin silent: refused too.
+  ({desktop,sent}=typist({active:EDITOR}));desktop.im='fail';
+  await assert.rejects(desktop.type(text,{window:EDITOR.id}),/cannot tell whether an input method is active.*use Copy/);assert.equal(sent.length,0);
+});
+
+test('KDE typing through an input method: the keys and the target are checked again after every Shift wait',async()=>{
+  const SHIFT_KEY=0xffe1,plain=sent=>sent.filter(([sym])=>sym!==SHIFT_KEY);
+  // Ctrl goes down while typing waits after Shift: the capital never goes out, and Shift goes up.
+  let {desktop,sent}=typist({active:EDITOR},{onKey:(sym,down,_all,press)=>{if(sym===SHIFT_KEY&&down)press(CTRL);}});desktop.im=true;
+  await assert.rejects(desktop.type('Av',{window:EDITOR.id}),/Stopped: a key you pressed may have combined with the typed text after 0 characters/);
+  assert.deepEqual(sent,[[SHIFT_KEY,1],[SHIFT_KEY,0]]);
+  // Focus moves during that wait: nothing reaches the other window.
+  const state={active:EDITOR};({desktop,sent}=typist(state,{onKey:(sym,down)=>{if(sym===SHIFT_KEY&&down)state.active=CHAT;}}));desktop.im=true;
+  await assert.rejects(desktop.type('Av',{window:EDITOR.id}),/Stopped: target changed after 0 characters/);assert.deepEqual(plain(sent),[]);assert.deepEqual(sent.at(-1),[SHIFT_KEY,0]);
+  // Focus moves while Shift goes up (after "A"): "v" stays unsent.
+  ({desktop,sent}=typist(state,{onKey:(sym,down)=>{if(sym===SHIFT_KEY&&!down)state.active=CHAT;}}));state.active=EDITOR;desktop.im=true;
+  await assert.rejects(desktop.type('Av',{window:EDITOR.id}),/Stopped: target changed after 1 characters/);assert.equal(typedOf(plain(sent)),'A');
+  // A Shift release that fails is sent again at the end.
+  state.active=EDITOR;({desktop,sent}=typist(state));desktop.im=true;let fail=true;
+  desktop.remote={NotifyKeyboardKeysym:async(_s,_o,sym,down)=>{sent.push([sym,down]);if(sym===SHIFT_KEY&&!down&&fail){fail=false;throw new Error('refused');}}};
+  await assert.rejects(desktop.type('Av',{window:EDITOR.id}),/Stopped: desktop input refused after 1 characters/);
+  assert.deepEqual(sent.slice(-2),[[SHIFT_KEY,0],[SHIFT_KEY,0]]);
+  // Cancel once the last character is out (here while Shift goes up after "?"): the typing stands.
+  const cancel=new AbortController();({desktop,sent}=typist(state,{onKey:(sym,down)=>{if(sym===SHIFT_KEY&&!down)cancel.abort();}}));desktop.im=true;
+  await desktop.type('ok?',{window:EDITOR.id},undefined,cancel.signal);assert.equal(typedOf(plain(sent)),'ok?');assert.deepEqual(sent.at(-1),[SHIFT_KEY,0]);
+  // A key held, or Cancel, right before Shift would go down (after "a"): no Shift at all.
+  ({desktop,sent}=typist(state,{onKey:(sym,down,_all,press)=>{if(sym===0x61&&!down)press(CTRL);}}));desktop.im=true;
+  await assert.rejects(desktop.type('aA',{window:EDITOR.id}),/Stopped: a key you pressed may have combined with the typed text after 1 characters/);assert.deepEqual(sent,[[0x61,1],[0x61,0]]);
+  const early=new AbortController();({desktop,sent}=typist(state,{onKey:(sym,down)=>{if(sym===0x61&&!down)early.abort();}}));desktop.im=true;
+  await assert.rejects(desktop.type('aA',{window:EDITOR.id},undefined,early.signal),/^Error: Cancelled\.$/);assert.deepEqual(sent,[[0x61,1],[0x61,0]]);
+  // Shift that cannot be released, twice: that is the error.
+  ({desktop,sent}=typist(state));desktop.im=true;
+  desktop.remote={NotifyKeyboardKeysym:async(_s,_o,sym,down)=>{sent.push([sym,down]);if(sym===SHIFT_KEY&&!down)throw new Error('refused');}};
+  await assert.rejects(desktop.type('Av',{window:EDITOR.id}),/could not release Shift/);assert.equal(sent.filter(([sym,down])=>sym===SHIFT_KEY&&!down).length,3);
+  // After Cancel the caller shows only "Cancelled.": the stuck Shift goes out as a warning of its own.
+  const stuck=new AbortController(),warnings=[];({desktop,sent}=typist(state));desktop.im=true;desktop.on('warning',message=>warnings.push(message));
+  desktop.remote={NotifyKeyboardKeysym:async(_s,_o,sym,down)=>{sent.push([sym,down]);if(sym===SHIFT_KEY&&down)stuck.abort();if(sym===SHIFT_KEY&&!down)throw new Error('refused');}};
+  await assert.rejects(desktop.type('Av',{window:EDITOR.id},undefined,stuck.signal),/could not release Shift/);assert.deepEqual(warnings,['NutType could not release Shift. Press and release Shift yourself.']);
+  // A text field has focus but KWin has no input method set: typed as without one, any layout, any character.
+  ({desktop,sent}=typist(state));desktop.im='field';desktop.layout=['de','','German'];
+  await desktop.type('Café — Ok?',{window:EDITOR.id});assert.deepEqual(plain(sent),sent);assert.equal(typedOf(sent),'Café — Ok?');
+  // KWin stops answering at the 20-character check: one plain reason.
+  ({desktop,sent}=typist(state,{onKey:(_sym,down,all)=>{if(down&&downs(all)===5)desktop.im='fail';}}));
+  await assert.rejects(desktop.type('a'.repeat(30),{window:EDITOR.id}),/^Error: Stopped: KWin did not say whether an input method is active after 20 characters\. Transcript saved\.$/);
 });

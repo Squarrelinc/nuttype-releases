@@ -21,6 +21,7 @@ const HOST = 'nuttype.example.ts.net', SELF = '127.0.0.5', PEER = '127.0.0.1', O
 const createHashHex = value => crypto.createHash('sha256').update(value).digest('hex');
 const skip = opensslPath() ? false : 'openssl not found';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nuttype-share-'));
+test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 const certs = skip ? {} : makeCerts(path.join(dir, 'certs'), HOST);
 fs.writeFileSync(path.join(dir, 'rootA.pem'), certs.rootA ?? '');
 let files = 0;

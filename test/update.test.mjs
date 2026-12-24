@@ -165,13 +165,14 @@ test('Windows helper keeps and restarts the old exe when the new file stays lock
   fs.writeFileSync(target, `@echo old> "${marker}"\r\n`); fs.writeFileSync(staged, `@echo new> "${marker}"\r\n`);
   // FileShare.Read: others may read but not rename or delete, as a virus scanner opens it.
   const holder = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '$f = [IO.File]::Open($env:HOLD, "Open", "Read", "Read"); "held"; Start-Sleep -Seconds 14; $f.Close()'], { env: { ...process.env, HOLD: staged }, stdio: ['ignore', 'pipe', 'inherit'] });
+  const holderExit = new Promise(resolve => holder.once('exit', resolve)); // before any wait: a slow machine may outlast the 14 s
   await new Promise(resolve => holder.stdout.once('data', resolve));
   const next = relaunchCommand('win32', [process.pid + 999999], staged, target);
   spawn(next.command, next.args, next.options).unref();
   await waitFor(marker, 40_000);
   assert.match(fs.readFileSync(marker, 'utf8'), /old/);
   assert.match(fs.readFileSync(target, 'utf8'), /echo old/); assert.ok(fs.existsSync(staged));
-  await new Promise(resolve => holder.once('exit', resolve));
+  await holderExit;
 });
 
 // Restart reserves everything before its one await on GitHub: work that started during that wait would finish only to

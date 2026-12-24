@@ -86,7 +86,7 @@ export function activeReport(msg){
 // Each KWin call gets callLimit ms, so a stalled KWin never blocks later calls. A missing session bus rejects too.
 // anchor(): the bar's place when the script loads. onMoved(anchor): the user dropped the bar there.
 export function kwinDock({file,pid=process.pid,bus,callLimit=5000,anchor=()=>({edge:'bottom',at:0.5}),onMoved=()=>{}}){
-  const name=`nuttype-dock-${pid}`,pending=new Map();let loaded=false,quitting=false,listening=false,placer,chain=Promise.resolve();
+  const name=`nuttype-dock-${pid}`,pending=new Map();let loaded=false,quitting=false,held=false,listening=false,placer,chain=Promise.resolve();
   // An answer counts only with its query's nonce and from the KWin owner read for that query: only KWin, or a KWin
   // script, can name the target.
   const onCall=msg=>{
@@ -155,11 +155,12 @@ export function kwinDock({file,pid=process.pid,bus,callLimit=5000,anchor=()=>({e
     // True from the first quit on: main starts no new work, so nothing can veto the quit that follows the unload.
     get quitting(){return quitting;},
     set,
-    // Quit once: unload after any pending load settles, then quit again within limit ms whatever KWin does.
-    holdQuit(event,app,limit=2000){
-      if(quitting)return false;quitting=true;event.preventDefault();
+    // Quit once: unload after any pending load settles and run also(), then quit again within limit ms whatever happens.
+    // A second quit meanwhile waits too.
+    holdQuit(event,app,limit=2000,also=async()=>{}){
+      if(quitting&&!held)return false;event.preventDefault();if(held)return true;quitting=held=true;
       let timer;const deadline=new Promise(resolve=>{timer=setTimeout(resolve,limit);});
-      Promise.race([set(false).catch(()=>{}),deadline]).finally(()=>{clearTimeout(timer);app.quit();});
+      Promise.race([Promise.allSettled([set(false),also()]),deadline]).finally(()=>{clearTimeout(timer);held=false;app.quit();});
       return true;
     },
   };
