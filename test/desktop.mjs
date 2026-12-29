@@ -289,7 +289,10 @@ try{
   await instance.evaluate(({dialog},file)=>{dialog.showSaveDialog=async()=>({canceled:false,filePath:file});dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});dialog.showMessageBox=async()=>({response:1});},restoreFile);
   await page.evaluate(()=>window.nuttype.call('export',{includeContent:true}));assert.equal(JSON.parse(fs.readFileSync(restoreFile,'utf8')).settings.microphone,'');
   {const backup=JSON.parse(fs.readFileSync(restoreFile,'utf8'));backup.history.unshift({id:'old-dictation',createdAt:new Date(Date.now()-10*86400000).toISOString(),text:'Old words',raw:'Old words',duration:1});fs.writeFileSync(restoreFile,JSON.stringify(backup));}
+  // Clean up with belongs to this installation too: the backup says This computer, the Off chosen since stays.
+  assert.equal(JSON.parse(fs.readFileSync(restoreFile,'utf8')).cleanupWith,'local');await page.evaluate(()=>window.nuttype.call('cleanup-with',{kind:'off'}));
   const restoredData=await page.evaluate(()=>window.nuttype.call('import'));
+  assert.equal(restoredData.cleanupWith,'off');await page.evaluate(()=>window.nuttype.call('cleanup-with',{kind:'local'}));
   assert.equal(restoredData.settings.microphone,'legacy-test-id');assert.deepEqual(restoredData.microphones,[{kind:'device',id:'legacy-test-id',label:''},{kind:'default'}]);
   await page.evaluate(order=>window.nuttype.call('mic-priority',{order}),micOrder);
   await page.reload();await page.waitForSelector('.speak-key');

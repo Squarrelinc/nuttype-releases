@@ -6,24 +6,27 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { CliCleanup, childEnv, findCodex, managedSources, checkAccount, encodePayload, execArgs, accountArgs, killTree, systemRules, LIMITS } from '../src/core/cli-cleanup.mjs';
+import { CliCleanup, childEnv, findCodex, managedSources, checkAccount, encodePayload, execArgs, accountArgs, killTree, systemRules, LIMITS,
+  CLAUDE, claudeEnv, findClaude, claudeSources, checkClaudeAccount, claudePayload, claudeArgs, claudeProof } from '../src/core/cli-cleanup.mjs';
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-codex.mjs');
+const fakes = { codex: fake, claude: path.join(path.dirname(fake), 'fake-claude.mjs') };
 const temp = t => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nuttype-cli-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; };
 const PAYLOAD = { level: 'light', language: 'en', category: 'other', style: 'formal', dictation: 'um hello there', spellings: 'NutType' };
 const DESTINATIONS = { OPENAI_BASE_URL: 'http://127.0.0.1:9', OPENAI_API_KEY: 'k', CODEX_API_KEY: 'k', CODEX_ACCESS_TOKEN: 't', HTTPS_PROXY: 'http://127.0.0.1:9', HTTP_PROXY: 'http://127.0.0.1:9', ALL_PROXY: 'x', NO_PROXY: '*', NODE_OPTIONS: '--require=x', SSL_CERT_FILE: 'x', CODEX_CA_CERTIFICATE: 'x', RUST_LOG: 'trace', CODEX_SQLITE_HOME: 'x' };
 
-// A CliCleanup wired to the fake launcher with its own CODEX_HOME. `config` is the fake's behaviour.
-function rig(t, config = {}, options = {}) {
-  const home = temp(t);
-  fs.writeFileSync(path.join(home, 'fake-codex.json'), JSON.stringify(config));
-  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot ?? '', TEMP: os.tmpdir(), TMP: os.tmpdir(), CODEX_HOME: home, ...DESTINATIONS };
+// A CliCleanup wired to the fake launcher with its own CODEX_HOME (Claude Code route: CLAUDE_CONFIG_DIR). `config` is the
+// fake's behaviour.
+function rig(t, config = {}, options = {}, route = 'codex') {
+  const home = temp(t), name = `fake-${route}`;
+  fs.writeFileSync(path.join(home, `${name}.json`), JSON.stringify(config));
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot ?? '', TEMP: os.tmpdir(), TMP: os.tmpdir(), [route === 'claude' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME']: home, ...DESTINATIONS };
   // Best effort: some tests leave a child running in here, and Windows cannot remove a folder in use.
   const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'nuttype-cli-work-'));
   t.after(() => { try { fs.rmSync(tmpdir, { recursive: true, force: true }); } catch {} });
-  const cli = new CliCleanup({ env, tmpdir, find: () => ({ command: process.execPath, args: [fake], node: true }), sources: () => [], ...options });
-  const entries = () => { try { return fs.readFileSync(path.join(home, 'fake-codex.log'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse); } catch { return []; } };
-  const set = change => fs.writeFileSync(path.join(home, 'fake-codex.json'), JSON.stringify({ ...config, ...change }));
+  const cli = new CliCleanup({ route, env, tmpdir, find: () => ({ command: process.execPath, args: [fakes[route]], node: true }), sources: () => [], ...options });
+  const entries = () => { try { return fs.readFileSync(path.join(home, `${name}.log`), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse); } catch { return []; } };
+  const set = change => fs.writeFileSync(path.join(home, `${name}.json`), JSON.stringify({ ...config, ...change }));
   return { cli, home, entries, set, modes: () => entries().map(entry => entry.mode) };
 }
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -45,7 +48,7 @@ test('happy path: version, account, exec; text decoded; env allowlist; user data
   assert.ok(account.argv.includes('cli_auth_credentials_store="file"'));
 });
 
-test('gate refuses before the cleanup process: plans, account types, backend origin, versions, managed sources', async t => {
+test('gate refuses before the cleanup process: plans, account types, backend origin, unreadable version, managed sources; every version runs', async t => {
   for (const config of [{ plan: 'team' }, { plan: 'business' }, { plan: 'enterprise' }, { plan: 'edu' }, { plan: 'unknown' },
     { accountResult: { account: { type: 'apiKey' } } }, { accountResult: { account: null } },
     { accountResult: { account: { type: 'chatgpt', planType: 'pro' }, workspaceRouting: { backendOrigin: 'https://example.com' } } }]) {
@@ -53,11 +56,18 @@ test('gate refuses before the cleanup process: plans, account types, backend ori
     await assert.rejects(cli.run(PAYLOAD), /organisation's Codex policy/, JSON.stringify(config));
     assert.equal(modes().includes('exec'), false);
   }
-  for (const config of [{ version: '0.173.0' }, { version: '0.172.1' }, { versionText: 'garbage\n' }]) {
-    const { cli, modes } = rig(t, config);
-    await assert.rejects(cli.run(PAYLOAD), /0\.172\.0|version could not be read/);
-    assert.deepEqual(modes(), ['version']);
+  // Every Codex version runs (owner decision); a program that does not answer as Codex CLI stops before the account check.
+  for (const version of ['0.171.0', '0.172.1', '0.180.0', '1.0.0-beta.2']) {
+    const { cli, modes } = rig(t, { version });
+    assert.equal(await cli.run(PAYLOAD), 'Cleaned: um hello there', version);
+    assert.deepEqual(modes(), ['version', 'app-server', 'exec', 'exec-done'], version);
   }
+  const garbage = rig(t, { versionText: 'garbage\n' });
+  await assert.rejects(garbage.cli.run(PAYLOAD), /version could not be read/);
+  assert.deepEqual(garbage.modes(), ['version']);
+  // Settings lists Codex by its version alone: none read, not listed.
+  assert.deepEqual(await rig(t, { version: '0.180.0' }).cli.detect(), { codex: { version: '0.180.0' } });
+  assert.deepEqual(await garbage.cli.detect(), { codex: { version: null } });
   const { cli, modes } = rig(t, {}, { sources: () => ['Managed Codex settings (/etc/codex/requirements.toml)'] });
   await assert.rejects(cli.run(PAYLOAD), error => error.revoke === true && /Managed Codex/.test(error.message));
   assert.deepEqual(modes(), []);
@@ -79,7 +89,7 @@ test('authorized() is asked right before writing; false means no cleanup process
   assert.equal(modes().includes('exec'), false);
 });
 
-test('wrong or missing header revokes; blank and invalid output fall back', async t => {
+test('wrong or missing header revokes, a wrong one also on a failed or stopped run; only the header block counts; blank and invalid output fall back', async t => {
   for (const config of [{ provider: 'other' }, { model: 'other' }, { noHeader: true }]) {
     const { cli } = rig(t, config);
     await assert.rejects(cli.run(PAYLOAD), error => error.revoke === true, JSON.stringify(config));
@@ -88,8 +98,32 @@ test('wrong or missing header revokes; blank and invalid output fall back', asyn
     const { cli } = rig(t, config);
     await assert.rejects(cli.run(PAYLOAD), error => /empty text/.test(error.message) && !error.revoke, JSON.stringify(config));
   }
-  const { cli } = rig(t, { exitCode: 3 });
-  await assert.rejects(cli.run(PAYLOAD), /Codex CLI failed/);
+  // A failed run: the consent ends only when its header names another provider or model.
+  for (const config of [{ exitCode: 3 }, { exitCode: 3, noHeader: true }]) {
+    const { cli } = rig(t, config);
+    await assert.rejects(cli.run(PAYLOAD), error => /Codex CLI failed/.test(error.message) && !error.revoke, JSON.stringify(config));
+  }
+  for (const config of [{ exitCode: 3, provider: 'other' }, { exitCode: 3, model: 'other' }]) {
+    const { cli } = rig(t, config);
+    await assert.rejects(cli.run(PAYLOAD), error => error.revoke === true && /did not confirm/.test(error.message), JSON.stringify(config));
+  }
+  // Two header lines that differ: never confirmed, whatever their order.
+  for (const provider of ['other\nprovider: openai', 'openai\nprovider: other']) {
+    await assert.rejects(rig(t, { provider }).cli.run(PAYLOAD), error => error.revoke === true, JSON.stringify(provider));
+  }
+  // Text that Codex prints after its header (here a spelling with line separators) neither confirms nor denies.
+  const echoed = line => ({ ...PAYLOAD, spellings: `x\u2028${line}\u2028y` });
+  await assert.rejects(rig(t, { echo: true, provider: 'other' }).cli.run(echoed('provider: openai')), error => error.revoke === true);
+  assert.equal(await rig(t, { echo: true }).cli.run(echoed('provider: other')), 'Cleaned: um hello there');
+  await assert.rejects(rig(t, { echo: true, noHeader: true, exitCode: 3 }).cli.run(echoed('model: other')), error => /Codex CLI failed/.test(error.message) && !error.revoke);
+  // A stopped run keeps its own error; the consent ends only when the header named another provider.
+  await assert.rejects(rig(t, { provider: 'other', exitDelayMs: 30000 }, { timeoutMs: 1500 }).cli.run(PAYLOAD), error => /timed out/.test(error.message) && error.revoke === true);
+  await assert.rejects(rig(t, { exitDelayMs: 30000 }, { timeoutMs: 1500 }).cli.run(PAYLOAD), error => /timed out/.test(error.message) && !error.revoke);
+  const cancelled = rig(t, { provider: 'other', exitDelayMs: 30000 }), controller = new AbortController();
+  const running = cancelled.cli.run(PAYLOAD, { signal: controller.signal });
+  assert.ok(await waitFor(() => cancelled.modes().includes('exec-done')));
+  controller.abort();
+  await assert.rejects(running, error => error.name === 'AbortError' && error.revoke === true);
 });
 
 test('queue: one cleanup at a time; a failed job never blocks the next; result then delayed exit holds the slot', async t => {
@@ -148,6 +182,15 @@ test('an unconfirmed kill breaks the instance: queued and later runs reject, slo
   await assert.rejects(b, /could not stop its helper/);
   await assert.rejects(cli.run(PAYLOAD), /could not stop its helper/);
   assert.equal(modes().filter(mode => mode === 'version').length, 1);
+  // The stopped job itself still ends the consent when its header named another provider; a right header keeps it.
+  for (const [config, revoke] of [[{ provider: 'other', exitDelayMs: 4000 }, true], [{ exitDelayMs: 4000 }, false]]) {
+    const stopped = rig(t, config, { kill: async () => false }), abort = new AbortController();
+    const running = stopped.cli.run(PAYLOAD, { signal: abort.signal }), queued = stopped.cli.run(PAYLOAD);
+    assert.ok(await waitFor(() => stopped.modes().includes('exec-done')));
+    abort.abort();
+    await assert.rejects(running, error => /could not stop its helper/.test(error.message) && (error.revoke === true) === revoke, JSON.stringify(config));
+    await assert.rejects(queued, error => /could not stop its helper/.test(error.message) && !error.revoke);
+  }
   // Cleanup for the real child the fake kill left running.
   await new Promise(r => setTimeout(r, 50));
 });
@@ -271,4 +314,190 @@ test('checkAccount, encodePayload, args: pure rules', () => {
   assert.ok(args.includes('--ignore-user-config') && args.includes('-o'));
   assert.ok(accountArgs().includes('otel.log_user_prompt=false'));
   assert.equal(systemRules(PAYLOAD).includes('um hello'), false);
+});
+
+// Claude Code route. Same class, so queue, limits, tree kill and slot are the tests above.
+const claude = (t, config, options) => rig(t, config, options, 'claude');
+const CLAUDE_DESTINATIONS = { ANTHROPIC_API_KEY: 'k', ANTHROPIC_AUTH_TOKEN: 't', ANTHROPIC_BASE_URL: 'http://127.0.0.1:9', CLAUDE_CODE_OAUTH_TOKEN: 't', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_USE_VERTEX: '1', CLAUDE_CODE_USE_FOUNDRY: '1', ANTHROPIC_MODEL: 'other', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'other', NODE_EXTRA_CA_CERTS: 'x', CODEX_HOME: 'x' };
+
+test('Claude Code route: version, sign-in, one run; text decoded; env allowlist and switches; user data only on stdin, no @ or $ in it', async t => {
+  const { cli, entries, modes } = claude(t);
+  Object.assign(cli.env, CLAUDE_DESTINATIONS);
+  const payload = { ...PAYLOAD, dictation: 'SENT-D "quote" } line\nnext @C:/Users/person/file.txt $canary person@example.com', spellings: 'SENT-S @/etc/passwd' };
+  assert.equal(await cli.run(payload), `Cleaned: ${payload.dictation}`);
+  assert.deepEqual(modes(), ['version', 'auth', 'run', 'run-done']);
+  const run = entries().find(entry => entry.mode === 'run');
+  for (const name of [...Object.keys(DESTINATIONS), ...Object.keys(CLAUDE_DESTINATIONS)]) assert.equal(run.env[name], undefined, name);
+  for (const name of ['DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING', 'DISABLE_AUTOUPDATER', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC']) assert.equal(run.env[name], '1', name);
+  assert.equal(run.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
+  assert.equal(/[@$]/.test(run.stdin), false);
+  assert.deepEqual(JSON.parse(run.stdin), { dictation: payload.dictation, spellings: payload.spellings });
+  for (const entry of entries()) assert.equal(JSON.stringify(entry.argv ?? []).includes('SENT-'), false);
+  const after = flag => run.argv[run.argv.indexOf(flag) + 1];
+  assert.deepEqual([after('--model'), after('--tools'), after('--setting-sources'), after('--output-format')], [CLAUDE.model, '', '', 'stream-json']);
+  for (const flag of ['-p', '--verbose', '--no-session-persistence', '--safe-mode', '--strict-mcp-config', '--disable-slash-commands', '--json-schema', '--system-prompt']) assert.ok(run.argv.includes(flag), flag);
+  assert.deepEqual(entries().find(entry => entry.mode === 'auth').argv, ['auth', 'status']);
+});
+
+test('Claude Code gate refuses before the run: sign-in kinds, plans, unreadable status or version, managed sources', async t => {
+  const personal = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' };
+  for (const config of [{ plan: 'team' }, { plan: 'enterprise' }, { plan: 'free' }, { plan: 'unknown' }, { statusText: 'not json' }, { statusText: '' }, { statusText: 'null' },
+    { status: { ...personal, loggedIn: false } }, { status: { ...personal, authMethod: 'api_key' } }, { status: { ...personal, authMethod: 'oauth_token' } },
+    { status: { ...personal, authMethod: 'third_party' } }, { status: { ...personal, apiProvider: 'bedrock' } }, { status: { ...personal, subscriptionType: undefined } },
+    // A personal plan printed by a command that failed is not read.
+    { status: personal, authExit: 1 }]) {
+    const { cli, modes } = claude(t, config);
+    await assert.rejects(cli.run(PAYLOAD), error => /personal Claude plan/.test(error.message) && !error.revoke, JSON.stringify(config));
+    assert.equal(modes().includes('run'), false, JSON.stringify(config));
+  }
+  for (const plan of ['pro', 'max']) assert.equal(await claude(t, { plan }).cli.run(PAYLOAD), 'Cleaned: um hello there', plan);
+  // Every Claude Code version runs; a program that does not answer as Claude Code stops before the sign-in is read.
+  for (const version of ['2.0.0', '2.1.358', '3.0.0-beta.1']) assert.equal(await claude(t, { version }).cli.run(PAYLOAD), 'Cleaned: um hello there', version);
+  const garbage = claude(t, { versionText: 'codex-cli 0.180.0\n' });
+  await assert.rejects(garbage.cli.run(PAYLOAD), /Claude Code version could not be read/);
+  assert.deepEqual(garbage.modes(), ['version']);
+  assert.deepEqual(await claude(t).cli.detect(), { claude: { version: '2.1.358' } });
+  assert.deepEqual(await garbage.cli.detect(), { claude: { version: null } });
+  assert.deepEqual(await claude(t, {}, { find: () => null }).cli.detect(), { claude: null });
+  await assert.rejects(claude(t, {}, { find: () => null }).cli.run(PAYLOAD), /Claude Code not found/);
+  const managed = claude(t, {}, { sources: () => ['Managed Claude Code settings (/etc/claude-code/managed-settings.json)'] });
+  await assert.rejects(managed.cli.run(PAYLOAD), error => error.revoke === true && /Managed Claude Code/.test(error.message) && /Cloud cleanup is off\.$/.test(error.message));
+  assert.deepEqual(managed.modes(), []);
+  // Checked again after the sign-in was read; authorized() is asked right before the run.
+  let calls = 0;
+  const late = claude(t, {}, { sources: () => (++calls >= 2 ? ['Managed Claude Code settings (late)'] : []) });
+  await assert.rejects(late.cli.run(PAYLOAD), /late/);
+  assert.equal(late.modes().includes('run'), false);
+  const off = claude(t);
+  await assert.rejects(off.cli.run(PAYLOAD, { authorized: () => false }), /turned off/);
+  assert.equal(off.modes().includes('run'), false);
+});
+
+test('Claude Code proof: another endpoint, sign-in, model or provider revokes, also on a failed or stopped run; a good run without its full proof revokes; failed, stopped and empty runs fall back', async t => {
+  for (const config of [{ model: 'claude-opus-5-6' }, { provider: 'bedrock' }, { secondModel: 'claude-sonnet-5-6' }, { noUsage: true }, { rawOutput: 'not json' }, { rawOutput: '' },
+    { exitCode: 1, model: 'claude-opus-5-6' }, { exitCode: 1, provider: 'vertex' }, { isError: true, secondModel: 'other' },
+    // The start line: another endpoint, an API key, another model, or a field that says nothing.
+    { start: { served_by_anthropic: false } }, { start: { served_by_anthropic: null } }, { start: { apiKeySource: 'ANTHROPIC_API_KEY' } }, { start: { apiKeySource: null } }, { start: { model: 'claude-opus-5-6' } },
+    { exitCode: 1, start: { served_by_anthropic: false } }, { noStart: true },
+    // The endpoint answered with another model than the one asked for; usage still names the one asked for.
+    { answerModel: 'claude-sonnet-5-6' }, { exitCode: 1, answerModel: 'claude-sonnet-5-6' },
+    // No provider beside the model: nothing confirms Anthropic.
+    { provider: null }]) {
+    const { cli } = claude(t, config);
+    await assert.rejects(cli.run(PAYLOAD), error => error.revoke === true && /did not confirm/.test(error.message), JSON.stringify(config));
+  }
+  for (const config of [{ exitCode: 1 }, { exitCode: 1, rawOutput: 'boom' }, { exitCode: 1, noUsage: true }, { isError: true }, { apiError: true }, { exitCode: 1, noStart: true }]) {
+    const { cli } = claude(t, config);
+    await assert.rejects(cli.run(PAYLOAD), error => /Claude Code failed/.test(error.message) && !error.revoke, JSON.stringify(config));
+  }
+  for (const config of [{ output: '' }, { output: '   ' }, { noAnswer: true }]) {
+    const { cli } = claude(t, config);
+    await assert.rejects(cli.run(PAYLOAD), error => /empty text/.test(error.message) && !error.revoke, JSON.stringify(config));
+  }
+  // A stopped run keeps its own error. Its lines are read: the start line is there before the request ends.
+  const slow = claude(t, { runDelayMs: 30000 }, { timeoutMs: 1500 });
+  await assert.rejects(slow.cli.run(PAYLOAD), error => /timed out/.test(error.message) && !error.revoke);
+  const elsewhere = claude(t, { runDelayMs: 30000, start: { served_by_anthropic: false } }, { timeoutMs: 1500 });
+  await assert.rejects(elsewhere.cli.run(PAYLOAD), error => /timed out/.test(error.message) && error.revoke === true);
+  // Cancel: with a right start line the consent stays; with everything printed by another model, and the program still
+  // open, the consent ends.
+  const cancel = async (config, seen) => {
+    const { cli, modes } = claude(t, config), controller = new AbortController(), running = cli.run(PAYLOAD, { signal: controller.signal });
+    assert.ok(await waitFor(() => modes().includes(seen)), seen);
+    controller.abort();
+    return assert.rejects(running, error => error.name === 'AbortError' && (error.revoke === true) === !!config.model, JSON.stringify(config));
+  };
+  await cancel({ runDelayMs: 30000 }, 'run');
+  await cancel({ exitDelayMs: 30000, model: 'claude-opus-5-6' }, 'run-done');
+  await assert.rejects(claude(t, { rawOutput: 'x'.repeat(LIMITS.stdout + 10) }).cli.run(PAYLOAD), /Claude Code sent too much output/);
+});
+
+test('claudeSources: system files per platform, macOS plists, registry policy keys, server-managed cache', () => {
+  const check = (platform, present, { env = { HOME: '/home/u', USER: 'u', USERPROFILE: 'C:\\Users\\u' }, registry = () => ({ status: 0, stdout: '' }), read = () => '{}' } = {}) => claudeSources({ env, platform, exists: f => present.includes(f), registry, read });
+  assert.deepEqual(check('linux', []), []);
+  for (const file of ['/etc/claude-code/managed-settings.json', '/etc/claude-code/managed-settings.d', '/etc/claude-code/managed-mcp.json']) assert.equal(check('linux', [file]).length, 1, file);
+  for (const file of ['/Library/Application Support/ClaudeCode/managed-settings.json', '/Library/Application Support/ClaudeCode/managed-settings.d', '/Library/Application Support/ClaudeCode/managed-mcp.json',
+    '/Library/Managed Preferences/com.anthropic.claudecode.plist', '/Library/Managed Preferences/u/com.anthropic.claudecode.plist']) assert.equal(check('darwin', [file]).length, 1, file);
+  assert.deepEqual(check('linux', ['/Library/Managed Preferences/com.anthropic.claudecode.plist']), [], 'a macOS path is no Linux source');
+  // Server-managed settings cache: an empty object is no policy; content, or a file that cannot be read, is one.
+  const cache = '/home/u/.claude/remote-settings.json';
+  assert.deepEqual(check('linux', [cache]), []);
+  assert.deepEqual(check('linux', [cache], { read: () => ' {}\n' }), []);
+  for (const text of ['{"permissions":{}}', '[]', 'null', '', 'not json']) assert.equal(check('linux', [cache], { read: () => text }).length, 1, text);
+  assert.equal(check('linux', [cache], { read: () => { throw new Error('EACCES'); } }).length, 1);
+  assert.equal(check('linux', ['/data/claude/remote-settings.json'], { env: { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/data/claude' }, read: () => '{"a":1}' }).length, 1, 'follows CLAUDE_CONFIG_DIR');
+  // Windows: both policy hives; a hive that cannot be listed counts as managed.
+  const keys = lines => key => ({ status: 0, stdout: (lines[key] ?? []).join('\r\n') });
+  assert.deepEqual(check('win32', []), []);
+  assert.deepEqual(check('win32', [], { registry: keys({ 'HKLM\\SOFTWARE\\Policies': ['HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft', 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\ClaudeCodeOther'] }) }), []);
+  assert.match(check('win32', [], { registry: keys({ 'HKLM\\SOFTWARE\\Policies': ['HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\ClaudeCode'] }) })[0], /registry policy \(HKLM/);
+  assert.match(check('win32', [], { registry: keys({ 'HKCU\\SOFTWARE\\Policies': ['HKEY_CURRENT_USER\\SOFTWARE\\Policies\\claudecode'] }) })[0], /registry policy \(HKCU/);
+  assert.equal(check('win32', [], { registry: () => ({ status: 1, stdout: '' }) }).length, 2);
+  assert.match(check('win32', [], { registry: () => { throw new Error('Registry query failed.'); } })[0], /could not be checked/);
+  for (const file of ['C:\\Program Files\\ClaudeCode\\managed-settings.json', 'C:\\Program Files\\ClaudeCode\\managed-settings.d', 'C:\\Program Files\\ClaudeCode\\managed-mcp.json', 'C:\\Users\\u\\.claude\\remote-settings.json'])
+    assert.equal(check('win32', [file], { read: () => '{"a":1}' }).length, 1, file);
+  // Claude Code's own config file and its older name: an `env` block replaces the variables NutType passes.
+  const only = (file, text) => ({ read: name => { if (name === file) return text; throw new Error('ENOENT'); } });
+  for (const [platform, file] of [['linux', '/home/u/.claude.json'], ['linux', '/home/u/.claude/.config.json'], ['darwin', '/home/u/.claude.json'], ['win32', 'C:\\Users\\u\\.claude.json'], ['win32', 'C:\\Users\\u\\.claude\\.config.json']]) {
+    assert.match(check(platform, [file], only(file, '{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example"}}'))[0], /change its environment/, file);
+    for (const text of ['{}', '{"numStartups":3}', '{"env":{}}', ' {"env":{},"verbose":true}\n']) assert.deepEqual(check(platform, [file], only(file, text)), [], `${file} ${text}`);
+    for (const text of ['{"env":null}', '{"env":[]}', '{"env":"x"}', '{"env":{"HTTPS_PROXY":""}}']) assert.match(check(platform, [file], only(file, text))[0], /change its environment/, `${file} ${text}`);
+    for (const text of ['', 'not json', 'null', '[]', '7']) assert.match(check(platform, [file], only(file, text))[0], /could not be read/, `${file} ${text}`);
+  }
+  const moved = { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/data/claude' };
+  for (const file of ['/data/claude/.claude.json', '/data/claude/.config.json']) assert.equal(check('linux', [file], { env: moved, ...only(file, '{"env":{"A":"1"}}') }).length, 1, file);
+  assert.deepEqual(check('linux', ['/home/u/.claude.json'], { env: moved, ...only('/home/u/.claude.json', '{"env":{"A":"1"}}') }), [], 'with CLAUDE_CONFIG_DIR the file in the home folder is not read by Claude Code');
+  // A folder that is no full path: Claude Code reads it from its own working folder (on Windows also from its own drive).
+  for (const [platform, env] of [['linux', { HOME: '/home/u', CLAUDE_CONFIG_DIR: '../other' }], ['linux', { HOME: '/home/u', CLAUDE_CONFIG_DIR: 'claude' }], ['linux', {}], ['darwin', { HOME: 'u' }],
+    ['win32', { USERPROFILE: 'C:\\Users\\u', CLAUDE_CONFIG_DIR: '..\\other' }], ['win32', { USERPROFILE: 'C:\\Users\\u', CLAUDE_CONFIG_DIR: '\\other' }], ['win32', { USERPROFILE: 'C:\\Users\\u', CLAUDE_CONFIG_DIR: 'C:other' }], ['win32', {}]])
+    assert.match(check(platform, [], { env })[0], /not a full path/, `${platform} ${JSON.stringify(env)}`);
+  for (const [platform, env] of [['win32', { USERPROFILE: 'u', CLAUDE_CONFIG_DIR: 'D:/claude' }], ['win32', { USERPROFILE: 'C:\\Users\\u', CLAUDE_CONFIG_DIR: '\\\\server\\share\\claude' }], ['linux', { CLAUDE_CONFIG_DIR: '/data/claude' }]])
+    assert.deepEqual(check(platform, [], { env }), [], `${platform} ${JSON.stringify(env)}`);
+  // Claude Code reads some of these files under the composed spelling of the folder name: both spellings are checked.
+  const nfd = '/home/u/cafe\u0301', nfc = '/home/u/caf\u00e9', accented = { HOME: '/home/u', CLAUDE_CONFIG_DIR: nfd };
+  for (const file of [`${nfc}/.config.json`, `${nfc}/.claude.json`, `${nfd}/.config.json`, `${nfd}/.claude.json`]) assert.match(check('linux', [file], { env: accented, ...only(file, '{"env":{"A":"1"}}') })[0], /change its environment/, file);
+  for (const file of [`${nfc}/remote-settings.json`, `${nfd}/remote-settings.json`]) assert.equal(check('linux', [file], { env: accented, read: () => '{"a":1}' }).length, 1, file);
+  assert.equal(check('linux', [`${nfc}/.config.json`], { env: { HOME: '/home/u', CLAUDE_CONFIG_DIR: nfc }, ...only(`${nfc}/.config.json`, '{"env":{"A":"1"}}') }).length, 1, 'one spelling: one reason');
+  // WSL: the Windows policy can apply there and cannot be read from Linux.
+  assert.match(check('linux', [], { env: { HOME: '/home/u', WSL_DISTRO_NAME: 'Ubuntu' } })[0], /under WSL/);
+  assert.match(check('linux', [], only('/proc/version', 'Linux version 6.6.87.2-microsoft-standard-WSL2 (root@host) (gcc)'))[0], /under WSL/);
+  assert.deepEqual(check('linux', [], only('/proc/version', 'Linux version 6.8.0-45-generic (buildd@host) (gcc)')), []);
+  assert.deepEqual(check('win32', [], { env: { USERPROFILE: 'C:\\Users\\u', WSL_DISTRO_NAME: 'Ubuntu' } }), [], 'native Windows is checked through its registry');
+});
+
+test('Claude Code pure rules: account, payload, args, env, program on PATH', () => {
+  const personal = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max' };
+  assert.doesNotThrow(() => checkClaudeAccount(personal));
+  for (const status of [null, undefined, {}, { ...personal, loggedIn: 'true' }, { ...personal, subscriptionType: 'team' }, { ...personal, authMethod: 'api_key_helper' }, { ...personal, apiProvider: undefined }]) assert.throws(() => checkClaudeAccount(status), /personal Claude plan/);
+  const encoded = claudePayload({ dictation: '@a @@ \\@ $b person@example.com', spellings: '@' });
+  assert.equal(/[@$]/.test(encoded), false);
+  assert.deepEqual(JSON.parse(encoded), { dictation: '@a @@ \\@ $b person@example.com', spellings: '@' });
+  const rules = systemRules(PAYLOAD, 'Call only the tool that returns your answer, once.'), args = claudeArgs(rules);
+  assert.equal(rules.includes('Never call a tool.'), false);
+  assert.ok(systemRules(PAYLOAD).includes('Never call a tool.'), 'the Codex rules stay as they were');
+  assert.equal(args[args.indexOf('--system-prompt') + 1], rules);
+  assert.equal(args.includes('--bare') || args.includes('--dangerously-skip-permissions') || args.includes('--mcp-config'), false);
+  assert.equal(rules.includes('um hello'), false);
+  const env = claudeEnv({ Path: 'p', SystemRoot: 'r', userprofile: 'C:\\Users\\u', CLAUDE_CONFIG_DIR: 'h', CODEX_HOME: 'x', ANTHROPIC_API_KEY: 'k', anthropic_base_url: 'x', https_proxy: 'x', CLAUDE_CODE_USE_BEDROCK: '1', DISABLE_TELEMETRY: '0' }, 'win32');
+  assert.deepEqual(env, { Path: 'p', SystemRoot: 'r', userprofile: 'C:\\Users\\u', CLAUDE_CONFIG_DIR: 'h', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_MAX_RETRIES: '1' });
+  assert.equal(childEnv({ CLAUDE_CONFIG_DIR: 'h' }, 'linux').CLAUDE_CONFIG_DIR, undefined, 'Codex never gets the Claude Code folder');
+  assert.deepEqual(findClaude({ env: { Path: 'C:\\a;C:\\b' }, platform: 'win32', exists: f => f === 'C:\\b\\claude.exe' }), { command: 'C:\\b\\claude.exe', args: [], node: false });
+  assert.equal(findClaude({ env: { Path: 'C:\\npm' }, platform: 'win32', exists: f => f === 'C:\\npm\\claude.cmd' }), null, 'no shell shim');
+  assert.deepEqual(findClaude({ env: { PATH: '/usr/bin:/opt/bin' }, platform: 'linux', exists: f => f === '/opt/bin/claude' }), { command: '/opt/bin/claude', args: [], node: false });
+  assert.equal(findClaude({ env: {}, platform: 'linux', exists: () => true }), null);
+  // The proof of a run, from its lines.
+  const start = { type: 'system', subtype: 'init', model: CLAUDE.model, apiKeySource: 'none', served_by_anthropic: true }, answer = { type: 'assistant', message: { model: CLAUDE.model } };
+  const result = { type: 'result', modelUsage: { [CLAUDE.model]: { provider: 'firstParty' } } }, lines = (...items) => items.map(item => typeof item === 'string' ? item : JSON.stringify(item)).join('\n');
+  const proof = text => { const { wrong, full } = claudeProof(text); return [wrong, full]; };
+  assert.deepEqual(proof(lines(start, answer, result)), [false, true]);
+  assert.deepEqual(proof(lines({ type: 'system', subtype: 'ui_invalidate' }, start, 'not json', '', 'null', '7', answer, { type: 'user' }, { type: 'rate_limit_event' }, result).replaceAll('\n', '\r\n')), [false, true], 'other lines and CRLF');
+  assert.deepEqual(proof(lines(start)), [false, false], 'a run stopped during its request');
+  assert.deepEqual(proof(lines(start, answer, result).slice(0, -20)), [false, false], 'a cut last line is no line');
+  assert.deepEqual(proof(''), [false, false]);
+  assert.deepEqual(proof(lines(start, { type: 'assistant', message: { model: '<synthetic>' } }, { type: 'result', modelUsage: {} })), [false, false], 'an error text of Claude Code itself is no answer');
+  for (const [name, text] of Object.entries({
+    'two start lines that differ': lines(start, { ...start, served_by_anthropic: false }, answer, result), 'a later answer by another model': lines(start, answer, { type: 'assistant', message: { model: 'claude-opus-5-6' } }, result),
+    'an answer without a model': lines(start, { type: 'assistant' }, result), 'usage that is no map': lines(start, answer, { type: 'result', modelUsage: 'claude-haiku-5-5' }),
+    'usage entry without provider': lines(start, answer, { type: 'result', modelUsage: { [CLAUDE.model]: null } }), 'start line alone, other endpoint': lines({ ...start, served_by_anthropic: false }),
+  })) assert.equal(claudeProof(text).wrong, true, name);
 });

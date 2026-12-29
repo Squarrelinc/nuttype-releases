@@ -18,6 +18,8 @@ export const defaults = () => ({
   // Top level, not in settings: v0.1.15 refuses unknown settings, and a rollback must still read this file.
   floatingButton: true,
   bar: { edge: 'bottom', at: 0.5 },
+  // Clean up with: 'off' or 'local' only. Codex and another computer stand on their own files, never on this one.
+  cleanupWith: 'local',
   dictionary: [], snippets: [], history: [], notes: [], meetings: [], calendar: [],
   transforms: [
     { id: 'polish', name: 'Polish', prompt: 'Improve clarity and grammar. Keep meaning, facts, names and tone. Return only rewritten text.' },

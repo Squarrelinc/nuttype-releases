@@ -212,9 +212,10 @@ cloudTest('route order: cloud first; LAN, loopback and IP-literal speech servers
   assert.deepEqual(plain, []);
   const ts = 'https://relay-host.tail1234.ts.net', settings = { speechServer: ts, language: 'en' }, credential = { origin: ts, token: 'T'.repeat(43) };
   const order = [];
-  assert.equal((await transcribeAudio({ settings, credential, cloud: async () => { order.push('cloud'); return { text: 'cloud words' }; }, local, audio: audio(), fetcher })).text, 'cloud words');
+  assert.deepEqual(await transcribeAudio({ settings, credential, cloud: async () => { order.push('cloud'); return { text: 'cloud words' }; }, local, audio: audio(), fetcher }), { via: 'Cloud relay', text: 'cloud words' });
   assert.deepEqual([order, plain], [['cloud'], []], 'Tailscale never tried first while the relay is selected');
-  assert.equal((await transcribeAudio({ settings, credential, cloud: failing, local, audio: audio(), fetcher })).text, 'plain words');
+  const fellBack = await transcribeAudio({ settings, credential, cloud: failing, local, audio: audio(), fetcher });
+  assert.deepEqual([fellBack.text, fellBack.via], ['plain words', 'Speech server'], 'the fallback keeps its own label');
   assert.equal(plain.length, 1);
   assert.equal((await transcribeAudio({ settings, credential: null, cloud: failing, local, audio: audio(), fetcher })).text, 'local words', 'no Tailscale token: no fallback');
   const controller = new AbortController(); controller.abort();

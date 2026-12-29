@@ -113,7 +113,8 @@ try {
     if (process.env.NUTTYPE_REAL_DUMP) fs.writeFileSync(process.env.NUTTYPE_REAL_DUMP, body);
     const names = toolNames(body);
     for (const name of names) assert.ok(RESIDUAL_TOOLS.has(name), `unexpected tool ${name} (all: ${names.join(', ')})`);
-    for (const canary of ['CANARY-SKILL-DESC', 'CANARY-SKILL-BODY', 'CANARY-PLUGIN-DESC', 'CANARY-PLUGIN-SKILL', 'environment_context']) assert.equal(body.includes(canary), false, canary);
+    // Codex 0.180 lists a plugin's skill by name and file (`sample:sample-search`), no longer by its description.
+    for (const canary of ['CANARY-SKILL-DESC', 'CANARY-SKILL-BODY', 'CANARY-PLUGIN-DESC', 'CANARY-PLUGIN-SKILL', 'sample:sample-search', 'environment_context']) assert.equal(body.includes(canary), false, canary);
     noForbidden(body, 'b');
     assert.ok(body.includes('CANARY-AG'), 'global AGENTS.md is sent (O2, disclosed)');
     assert.equal(JSON.stringify(parsed.instructions ?? '').includes('SENT-'), false, 'user data not in instructions');
@@ -128,7 +129,7 @@ try {
       { env, stdin: JSON.stringify(sentinelPayload), cwd });
     const plain = responsesOf(control)[0]?.body ?? '';
     assert.ok(plain.includes('CANARY-SKILL-DESC') || plain.includes('CANARY-SKILL-BODY'), 'control: skill');
-    assert.ok(plain.includes('CANARY-PLUGIN-SKILL') || plain.includes('CANARY-PLUGIN-DESC'), 'control: plugin');
+    assert.ok(plain.includes('CANARY-PLUGIN-SKILL') || plain.includes('CANARY-PLUGIN-DESC') || plain.includes('sample:sample-search'), 'control: plugin');
     assert.ok(plain.includes('view_image'), 'control: view_image offered');
     assert.ok(toolNames(plain).includes('spawn_agent'), `control: multi-agent v2 tools (${toolNames(plain).join(', ')})`);
     assert.ok(toolNames(plain).some(name => !RESIDUAL_TOOLS.has(name)), 'control: extra tools');

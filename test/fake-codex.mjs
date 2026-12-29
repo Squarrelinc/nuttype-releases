@@ -55,6 +55,7 @@ if (args[0] === '--version') {
     if (config.stdoutFlood) await flush(process.stdout, 'o'.repeat(config.stdoutFlood));
     if (config.stderrFlood) await flush(process.stderr, 'e'.repeat(config.stderrFlood));
     if (!config.noHeader) process.stderr.write(`OpenAI Codex v0.172.0\n--------\nmodel: ${config.model ?? 'gpt-5.6-luna'}\nprovider: ${config.provider ?? 'openai'}\napproval: never\nsandbox: read-only\n--------\n`);
+    if (config.echo) process.stderr.write(`user\n${stdin}\n`); // real Codex prints its input after the header
     const dictation = JSON.parse(stdin).dictation;
     const out = config.rawOutput ?? JSON.stringify({ transcription: config.output ?? `Cleaned: ${dictation}` });
     fs.writeFileSync(flag('-o'), out);

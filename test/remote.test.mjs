@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/core/store.mjs';
 import { startRelay, pairDevice } from '../src/relay.mjs';
+import { speechModelName } from '../src/core/models.mjs';
 import { vocabularyHeader, remoteTranscribe, transcribeAudio, serverOrigin, routePlan } from '../src/core/remote.mjs';
 
 const temp=t=>{const directory=fs.mkdtempSync(path.join(os.tmpdir(),'nuttype-remote-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));return directory;};
@@ -36,13 +38,34 @@ test('relay transcribe returns raw text with desktop language and vocabulary, wr
   assert.equal((await fetch(url+'/v1/transcribe',{method:'POST',body:new Uint8Array(speechAudio())})).status,401);
   const settings={speechServer:url,language:'en'},credential={origin:serverOrigin(url),token};
   const result=await transcribeAudio({settings,credential,local:()=>{throw new Error('local used');},audio:speechAudio(),vocabulary:['DeskWord']});
-  assert.deepEqual(result,{text:'raw words',language:'en',elapsedMs:12});
+  assert.deepEqual(result,{text:'raw words',language:'en',elapsedMs:12,via:'Speech server'});
   assert.equal(seen[0].language,'en');assert.deepEqual(seen[0].vocabulary,['DeskWord']);
   assert.equal(store.state.settings.language,'fr');assert.equal(store.state.history.length,0);
   await transcribeAudio({settings,credential,local:()=>{throw new Error('local used');},audio:speechAudio(),vocabulary:[]});
   assert.deepEqual(seen[1].vocabulary,[]);
   const plain=await fetch(url+'/v1/transcribe',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/octet-stream'},body:new Uint8Array(speechAudio())});
   assert.equal(plain.status,200);assert.deepEqual(seen[2].vocabulary,['RelayWord']);assert.equal(seen[2].language,'fr');
+  // The server names its speech model (catalog name, else the file name, never a path of either style), also in its status.
+  const [model]=JSON.parse(fs.readFileSync(new URL('../src/core/speech-catalog.json',import.meta.url),'utf8')).models;
+  store.state.settings.modelPath=path.join(os.tmpdir(),'models',model.filename);
+  assert.equal((await transcribeAudio({settings,credential,local:()=>{throw new Error('local used');},audio:speechAudio(),vocabulary:[]})).model,model.name);
+  const get=async route=>(await fetch(url+route,{headers:{Authorization:`Bearer ${token}`}})).json();
+  assert.deepEqual(await get('/v1/status'),{speechModel:model.name,languageModel:false});
+  // A language model counts only while one is set and its server answers: by this word another computer offers this one for cleanup.
+  const llm=http.createServer((_req,res)=>res.end('{}'));await new Promise(resolve=>llm.listen(0,'127.0.0.1',resolve));
+  Object.assign(store.state.settings,{llmUrl:`http://127.0.0.1:${llm.address().port}/v1`,llmModel:'x'});
+  assert.equal((await get('/v1/status')).languageModel,true);
+  store.state.settings.llmModel='';assert.equal((await get('/v1/status')).languageModel,false,'an address without a model ID');store.state.settings.llmModel='x';
+  await new Promise(resolve=>{llm.close(resolve);llm.closeAllConnections();});
+  assert.equal((await get('/v1/status')).languageModel,false,'set, but nothing answers there');
+  Object.assign(store.state.settings,{llmUrl:'',llmModel:''});assert.equal('speechModel' in await get('/v1/preferences'),false,'preferences stay as they were');
+  for(const file of ['C:\\Users\\someone\\models\\My Own Model.GGUF','/home/someone/models/My Own Model.gguf'])assert.equal(speechModelName(file),'My Own Model',file);
+  assert.equal(speechModelName(''),'');
+  // A reported name is cut the same way on arrival, and this computer's own model is named when it transcribes.
+  const named=await transcribeAudio({settings,credential,fetcher:async()=>new Response(JSON.stringify({text:'x',model:'C:\\Users\\someone\\A Model'})),local:()=>{throw new Error('local used');},audio:speechAudio()});
+  assert.equal(named.model,'A Model');
+  const here={language:'en',speechServer:'',modelPath:path.join(os.tmpdir(),'Local Model.gguf')},setting=transcribeAudio({settings:here,local:async()=>{here.modelPath='changed meanwhile.gguf';return {text:'local words'};},audio:speechAudio()});
+  assert.deepEqual(await setting,{text:'local words',model:'Local Model'},'named before the work');
 });
 
 test('relay rejects malformed transcribe headers before silence check',async t=>{

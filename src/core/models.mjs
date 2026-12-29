@@ -23,6 +23,13 @@ const same = (a, b) => !!a && !!b && (win ? real(a).toLowerCase() === real(b).to
 
 export { allowedUrl, unlinked };
 
+// What to call a speech model file in History and to a signed-in computer: its catalog name, else its file name. Never a path:
+// win32.basename cuts both path styles, so a Windows path from a restored backup is cut on Linux too.
+export function speechModelName(file) {
+  const name = file ? path.win32.basename(file) : '';
+  return (catalogFile.models.find(model => model.filename === name)?.name ?? name.replace(/\.gguf$/i, '')).slice(0, 100);
+}
+
 // A catalog update can pin new bytes under the same file name. Files an earlier NutType installed stay valid.
 const releases = model => [model, ...(model.previous ?? [])];
 const fits = (model, size) => releases(model).some(file => file.size === size);

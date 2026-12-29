@@ -1,7 +1,7 @@
 import { beginCapture, endCapture, startMicTest, finishMicTest, cancelMicTest, playMicTest } from './capture.mjs';
 import { pickMicrophone } from '../core/microphones.mjs';
 import { meetingControl } from './meeting-control.mjs';
-import { rowState, latestOnly } from './model-row.mjs';
+import { rowState, latestOnly, newestChoice } from './model-row.mjs';
 import { modifierOf, keyOf, accelerator } from './shortcut.mjs';
 const api=window.nuttype,$=id=>document.getElementById(id);
 const icons={home:'M4 11l8-7 8 7v9h-5v-6H9v6H4z',history:'M12 7v5l3 2M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9z',dictionary:'M5 5a2 2 0 0 1 2-2h11v15H7a2 2 0 0 0-2 2zM5 20a2 2 0 0 0 2 1h11',snippets:'M9 8l-4 4 4 4M15 8l4 4-4 4',styles:'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4',transforms:'M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M18 6l-2.5 2.5M8.5 15.5L6 18',scratchpad:'M4 20h4L19 9l-4-4L4 16zM14 6l4 4',meetings:'M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 20a6 6 0 0 1 12 0M16 5.5a3 3 0 0 1 0 5.5M17 14a5 5 0 0 1 4 6',insights:'M5 20v-9M12 20V4M19 20v-6',environments:'M3 5h18v11H3zM8 20h8M12 16v4',sharing:'M8 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM11 18h2',settings:'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 13.5l1.6 1.2-2 3.4-1.9-.7a7 7 0 0 1-2.1 1.2L14.7 21h-4l-.3-2.4a7 7 0 0 1-2.1-1.2l-1.9.7-2-3.4 1.6-1.2a7 7 0 0 1 0-3L4.4 9.3l2-3.4 1.9.7a7 7 0 0 1 2.1-1.2L10.7 3h4l.3 2.4a7 7 0 0 1 2.1 1.2l1.9-.7 2 3.4-1.6 1.2a7 7 0 0 1 0 3z'};
@@ -95,7 +95,7 @@ function modelRow(model,language,tier,role){
 async function call(action,input){try{return await api.call(action,input);}catch(error){notice(error.message,true);throw error;}}
 // Live status events win over a state snapshot that may be older.
 const phase=()=>document.body.dataset.phase||state.status.phase;
-async function refresh(renderPage=true){state=await call('state');$('local-label').textContent=state.cloudCleanup?`Cloud cleanup on (${state.cloudCleanup.company})`:'Local models only';document.body.classList.toggle('dark',state.settings.theme==='dark'||state.settings.theme==='system'&&matchMedia('(prefers-color-scheme: dark)').matches);$('paste-latest').disabled=!state.canPaste||phase()!=='idle';$('undo-rewrite').disabled=!state.canUndo||phase()!=='idle';if(renderPage)render();}
+async function refresh(renderPage=true){state=await call('state');$('local-label').textContent=state.cloudCleanup?`Cloud cleanup on (${state.cloudCleanup.company})`:state.cleanup?.kind==='computer'?`Cleanup on ${state.cleanup.pin.label}`:state.languageModel?.state==='offline'?'Language model offline':'Local models only';modelView();document.body.classList.toggle('dark',state.settings.theme==='dark'||state.settings.theme==='system'&&matchMedia('(prefers-color-scheme: dark)').matches);$('paste-latest').disabled=!state.canPaste||phase()!=='idle';$('undo-rewrite').disabled=!state.canUndo||phase()!=='idle';if(renderPage)render();}
 function nav(){ $('nav').innerHTML=groups.map(([group,items])=>`<div role="group" aria-label="${group}"><div class="nav-group" aria-hidden="true">${group}</div>`+items.map(([id,label])=>`<button data-page="${id}" class="${page===id?'active':''}" ${page===id?'aria-current="page"':''} title="${label}"><span class="nav-symbol">${icon(id)}</span><span class="nav-label">${label}</span></button>`).join('')+'</div>').join(''); }
 function render(){$('page').classList.remove('settings-like');cancelMicTest();micSample=undefined;micRun++;nav();$('page-title').textContent=pages.find(x=>x[0]===page)[1];$('record-top').hidden=page==='home';$('section-label').textContent=titles[page];({home,history,dictionary:()=>entries('dictionary'),snippets:()=>entries('snippets'),styles,transforms:()=>entries('transforms'),scratchpad,meetings,insights,environments,sharing,settings})[page]();if(page==='home'){$('practice').value=practiceDraft;$('practice').oninput=()=>{practiceDraft=$('practice').value;};}if(page==='meetings')meetingTools();if(page==='history')recoveryTools();}
 function home(){
@@ -107,7 +107,7 @@ function history(){
   const rows=()=>{
     const query=$('search').value.toLowerCase();
     const items=state.history.filter(x=>`${x.text} ${x.raw} ${x.source}`.toLowerCase().includes(query));
-    $('history-list').innerHTML=items.length?items.map(item=>`<article class="card"><div class="entry-meta"><span>${date(item.createdAt)}</span><span>${html(item.source)}</span><span>${Math.round(item.duration??0)} sec</span>${item.raw!==item.text?'<span class="badge">Edited</span>':''}</div><div class="history-text">${html(item.text)}</div>${item.warning?`<p class="warning">${html(item.warning)}</p>`:''}<div class="actions">${item.audioFile?button('Play audio','play-audio',item.id):''}${button('Copy','copy-history',item.id)}${button(item.text===item.raw?'Redo cleanup':'Show original','raw-history',item.id)}${button('Learn correction','learn',item.id)}${button('Delete','delete-history',item.id,'class="danger"')}</div></article>`).join(''):empty('Your voice leaves a trail.','Completed dictations appear here. History stays on this device.');
+    $('history-list').innerHTML=items.length?items.map(item=>`<article class="card"><div class="entry-meta"><span>${date(item.createdAt)}</span><span>${html(item.source)}</span><span>${Math.round(item.duration??0)} sec</span>${item.via||item.model?`<span>${html([item.via||'This computer',item.model].filter(Boolean).join(' · '))}</span>`:''}${item.raw!==item.text?'<span class="badge">Edited</span>':''}</div><div class="history-text">${html(item.text)}</div>${item.warning?`<p class="warning">${html(item.warning)}</p>`:''}<div class="actions">${item.audioFile?button('Play audio','play-audio',item.id):''}${button('Copy','copy-history',item.id)}${button(item.text===item.raw?'Redo cleanup':'Show original','raw-history',item.id)}${button('Learn correction','learn',item.id)}${button('Delete','delete-history',item.id,'class="danger"')}</div></article>`).join(''):empty('Your voice leaves a trail.','Completed dictations appear here. History stays on this device.');
   };$('search').oninput=rows;rows();
 }
 function entries(collection){
@@ -127,21 +127,25 @@ function cloudCard(c){
 }
 function styles(){
   const examples={formal:'Let’s meet tomorrow. I have a few ideas.',casual:'Let’s meet tomorrow, I have a few ideas','very casual':'let’s meet tomorrow, i have a few ideas',excited:'Let’s meet tomorrow! I have a few ideas!'};
-  $('page').innerHTML=`<div class="card"><h2>How much should NutType edit?</h2><div class="field"><label for="cleanup">Auto Cleanup</label><select id="cleanup">${['none','light','medium','high'].map(level=>`<option ${state.settings.cleanup===level?'selected':''}>${level}</option>`).join('')}</select><small>None preserves raw speech. Light removes fillers and spoken punctuation. Semantic corrections and Medium/High need a local language model or cloud cleanup.</small></div></div><div class="card" id="cloud-cleanup"><h2>Cloud cleanup (optional)</h2><div id="cloud-cleanup-body" role="status"><p class="muted">Looking for Codex CLI…</p></div></div>${['personal','work','email','other'].map(category=>`<div class="card"><h2>${category[0].toUpperCase()+category.slice(1)}</h2><div class="grid ${category==='personal'?'':'two'}">${['formal','casual',...(category==='personal'?['very casual']:['excited'])].map(style=>`<button class="style-choice ${state.settings.styles[category]===style?'selected':''}" data-action="choose-style" data-category="${category}" data-id="${style}" aria-pressed="${state.settings.styles[category]===style}">${html(style)}<div class="style-example">${html(examples[style])}</div></button>`).join('')}</div></div>`).join('')}`;
+  $('page').innerHTML=`<div class="card"><h2>How much should NutType edit?</h2><div class="field"><label for="cleanup">Auto Cleanup</label><select id="cleanup">${['none','light','medium','high'].map(level=>`<option ${state.settings.cleanup===level?'selected':''}>${level}</option>`).join('')}</select><small>None preserves raw speech. Light removes fillers and spoken punctuation. Semantic corrections and Medium/High need a local language model or cloud cleanup. A dictation under 5 seconds gets Light at most.</small></div></div><div class="card" id="cloud-cleanup"><h2>Cloud cleanup (optional)</h2><div id="cloud-cleanup-body" role="status"><p class="muted">Looking for Codex CLI and Claude Code…</p></div></div>${['personal','work','email','other'].map(category=>`<div class="card"><h2>${category[0].toUpperCase()+category.slice(1)}</h2><div class="grid ${category==='personal'?'':'two'}">${['formal','casual',...(category==='personal'?['very casual']:['excited'])].map(style=>`<button class="style-choice ${state.settings.styles[category]===style?'selected':''}" data-action="choose-style" data-category="${category}" data-id="${style}" aria-pressed="${state.settings.styles[category]===style}">${html(style)}<div class="style-example">${html(examples[style])}</div></button>`).join('')}</div></div>`).join('')}`;
   $('cleanup').onchange=async()=>{await call('settings',{settings:{cleanup:$('cleanup').value}});await refresh(false);};
   cloudCleanup();
 }
-// Codex CLI cleanup card. Off by default; the main process asks for consent in a native dialog.
+// Cloud cleanup card: the Codex and the Claude Code sign-in route. Off by default; the main process asks for consent in a native dialog.
 async function cloudCleanup(){
   let info;try{info=await api.call('cli-detect');}catch(error){info={error:error.message};}
   const body=$('cloud-cleanup-body');if(!body)return;
   const on=state.cloudCleanup;
-  body.innerHTML=info.error?`<p class="warning">${html(info.error)}</p>`
-    :on?`<p>On: ${html(on.label)} (${html(on.modelLabel)}). Sends dictation text, never audio, to ${html(on.company)}. Phone dictation stays local.</p><div class="toolbar">${button('Turn off','cli-cleanup-off')}</div>`
-    :!info.codex?`<p class="muted">No Codex CLI found. Install Codex CLI and sign in with a personal ChatGPT plan to use Luna for cleanup.</p>`
-    :!info.codex.supported?`<p class="muted">Codex CLI ${html(info.codex.version??'(unknown version)')} found. NutType has checked Codex CLI 0.172.0 only, so cleanup stays local.</p>`
-    :info.blocked?`<p class="warning">${html(info.blocked)}. Cleanup stays local.</p><div class="toolbar">${button('Use Codex CLI (Luna, low)','cli-cleanup-on','','disabled')}</div>`
-    :`<p class="muted">Sends each dictation's text, never audio and never text from other apps, to OpenAI through your Codex sign-in. Takes about 5-15 seconds per dictation. Off by default.</p><div class="toolbar">${button('Use Codex CLI (Luna, low)','cli-cleanup-on')}</div>`;
+  // One route: its program missing, without a version, blocked by managed settings, or its button.
+  const route=(found,blocked,name,use,id,missing,sends)=>!found?`<p class="muted">${missing}</p>`
+    :!found.version?`<p class="muted">${name} found, but it did not report its version. Cloud cleanup stays off.</p>`
+    :blocked?`<p class="warning">${html(blocked)}. Cloud cleanup stays off.</p><div class="toolbar">${button(use,'cli-cleanup-on',id,'disabled')}</div>`
+    :`<p class="muted">${sends}</p><div class="toolbar">${button(use,'cli-cleanup-on',id)}</div>`;
+  // The route that is on comes first: a detection that fails must not hide its Turn off button.
+  body.innerHTML=on?`<p>On: ${html(on.label)} (${html(on.modelLabel)}). Sends dictation text with your dictionary's spellings and the kind of app, never audio, to ${html(on.company)}. Phone dictation stays local.</p><div class="toolbar">${button('Turn off','cli-cleanup-off')}</div>`
+    :info.error?`<p class="warning">${html(info.error)}</p>`
+    :route(info.codex,info.blocked,'Codex CLI','Use Codex CLI (Luna, low)','codex','No Codex CLI found. Install Codex CLI and sign in with a personal ChatGPT plan to use Luna for cleanup.',"Sends each dictation's text, with your dictionary's spellings and the kind of app, to OpenAI through your Codex sign-in. Never audio, never text from other apps. Takes about 5-15 seconds per dictation. Off by default.")
+      +route(info.claude,info.claudeBlocked,'Claude Code','Use Claude Code (Haiku 5.5)','claude','No Claude Code found. Install Claude Code and sign in with a personal Claude plan (Pro or Max) to use Haiku for cleanup.',"Sends each dictation's text, with your dictionary's spellings and the kind of app, to Anthropic through your Claude Code sign-in. Never audio, never text from other apps. Takes a few seconds per dictation. Off by default.");
 }
 export function sanitizeNote(content){
   const doc=new DOMParser().parseFromString(content,'text/html'),allowed=new Set(['P','DIV','BR','B','STRONG','I','EM','U','S','UL','OL','LI','BLOCKQUOTE','H1','H2','H3','CODE','PRE','A','IMG']);
@@ -231,7 +235,7 @@ function saveField(field){
       throw error;}
     field.removeAttribute('aria-invalid');if($('notice').classList.contains('error'))notice('');
     if(key==='speechToken'){field.value='';notice('Speech server token saved.');}
-    await refresh(false);speechView();if(key==='language')drawModels();
+    await refresh(false);speechView();if(key==='language')drawModels();if(key==='llmUrl')api.call('llm-status').catch(()=>{});
   });
 }
 // The route NutType uses now (main's routePlan, the same reading transcribe uses), as words.
@@ -280,13 +284,66 @@ function chooserView(){
   if(box.dataset.options!==options){box.innerHTML=options;box.dataset.options=options;}
   if(!choosing)box.value=pin?.id??'';
   box.disabled=$('transcribe-with-refresh').disabled=!a.signedIn||choosing;
-  $('transcribe-with-note').textContent=a.signedIn?a.pinNote??'':'Sign in under Environments, Account, to transcribe on your other computers.';
+  $('transcribe-with-note').textContent=a.signedIn?a.pinNote??seenText(a):'Sign in under Environments, Account, to transcribe on your other computers.';
+}
+// What the chosen computer last answered (main's sconnect.seen): connected with its speech model, offline with the reason, or being checked.
+function seenText(a){
+  const k=a.seen,name=a.pin?.label;if(!k||!name)return '';
+  if(k.state==='ok')return `Connected to ${name}.${k.model?` Speech model: ${k.model}.`:''}`;
+  if(k.state==='offline')return k.checking?`Reconnecting to ${name}…`:`Offline: ${k.why} This computer transcribes until it answers.`;
+  if(k.state==='error')return `Trouble with ${name}: ${k.why}`; // sign-in or pin trouble or a refusal, no outage
+  return `Checking ${name}…`;
 }
 async function loadComputers(){
   computersSignedIn=!!state.sconnect?.signedIn;computers=null;chooserView();
   if(!$('transcribe-with')||!computersSignedIn)return;
   $('transcribe-with-note').textContent='Looking for your computers…';
   try{computers=await api.call('sconnect-computers');chooserView();}catch(error){chooserView();$('transcribe-with-note').textContent=error.message;}
+  if(state.sconnect?.pin)api.call('sconnect-check').catch(()=>{}); // the note follows through main's change event
+}
+// Clean up with chooser: which language model cleans up dictations (main's state.cleanup). Off; this computer's language
+// model when one is set (none set and nothing else chosen: main says Off); each of the account's other computers, asked when Settings opens (one that does not answer or has
+// no language model cannot be chosen; the note says why); Codex and Claude Code when their sign-in can be used. The value follows main
+// except while a choice is being checked: then it shows what was asked. The box stays usable during a check, so Off can be
+// picked at any moment; main lets the newest choice decide, and an older one that it stopped ends here without a word.
+let cleaners=null,codex=null,cleaning=false,cleanerRun=0,cleanerValue='';const cleanerChoice=newestChoice();
+function cleanerView(){
+  const box=$('cleanup-with'),c=state.cleanup;if(!box||!c)return;
+  const pin=c.pin,list=[...(cleaners??[]),...(pin&&!cleaners?.some(x=>x.id===pin.id)?[pin]:[])],out=x=>['offline','error'].includes(x.state);
+  const options=`<option value="off">Off</option>${c.local?`<option value="local">${ROUTE_NAME.local}${state.languageModel?.state==='offline'?' (offline)':''}</option>`:''}${list.map(x=>`<option value="computer:${html(x.id)}" ${out(x)&&x.id!==pin?.id?'disabled':''}>${html(x.label)}${out(x)?' (not available)':''}</option>`).join('')}${c.kind==='codex'||(codex?.codex?.version&&!codex.blocked)?'<option value="codex">Codex sign-in (OpenAI)</option>':''}${c.kind==='claude'||(codex?.claude?.version&&!codex.claudeBlocked)?'<option value="claude">Claude Code sign-in (Anthropic)</option>':''}`;
+  if(box.dataset.options!==options){box.innerHTML=options;box.dataset.options=options;}
+  box.value=cleaning?cleanerValue:c.kind==='computer'?`computer:${pin.id}`:c.kind;
+  $('cleanup-with-refresh').disabled=cleaning;
+  const k=c.seen,name=pin?.label;
+  $('cleanup-with-note').textContent=c.pinNote??(c.kind==='computer'&&k
+    ?k.state==='ok'?`Connected to ${name}.`:k.state==='offline'?k.checking?`Reconnecting to ${name}…`:`Offline: ${k.why} Dictation gets light cleanup until it answers.`:k.state==='error'?`Trouble with ${name}: ${k.why}`:`Checking ${name}…`
+    :c.available&&!c.signedIn?'Sign in under Environments, Account, to use a language model on your other computers.'
+    :list.filter(x=>out(x)&&x.id!==pin?.id).map(x=>x.why).join(' '));
+}
+async function loadCleaners(){
+  const run=++cleanerRun;cleaners=null;cleanerView();if(!$('cleanup-with'))return;
+  api.call('cli-detect').then(info=>{codex=info;cleanerView();}).catch(()=>{});
+  if(!state.cleanup?.signedIn)return;
+  $('cleanup-with-note').textContent='Asking your computers…';
+  // No list: the chosen computer's own note stands (main asked it); without one, the reason the list failed.
+  // A list that comes back after a sign-out or behind a newer round is dropped: it could offer the old account's computers.
+  try{const list=await api.call('cleanup-computers');if(run!==cleanerRun||!state.cleanup?.signedIn)return;cleaners=list;cleanerView();}catch(error){if(run!==cleanerRun)return;await refresh(false);cleanerView();if(state.cleanup?.kind!=='computer'&&$('cleanup-with-note'))$('cleanup-with-note').textContent=error.message;}
+}
+async function chooseCleaner(value){
+  const mine=cleanerChoice.ask(value);let asked=false,none=false;
+  // The box shows the choice on its way, and stays usable: Off can be picked at any moment.
+  const show=shown=>{cleaning=true;cleanerValue=shown;notice(shown.startsWith('computer:')?'Asking that computer for its language model…':'');cleanerView();};
+  show(value);
+  try{
+    if(value==='codex'||value==='claude')none=!await api.call('cli-cleanup-on',{provider:value}); // main asks in its own dialog; Cancel leaves the choice as it was
+    else if(value.startsWith('computer:')){await api.call('cleanup-with',{kind:'computer',id:value.slice(9)});asked=true;}
+    else await api.call('cleanup-with',{kind:value});
+  }catch(error){if(cleanerChoice.reports(mine))notice(error.message,true);}
+  const reports=cleanerChoice.reports(mine),older=cleanerChoice.end(mine,none);
+  if(!reports)return; // a newer choice was asked since: that one reports
+  if(older!==undefined){show(older);return;} // Cancel with a computer still being asked: that one is on its way again, and shows
+  cleaning=false;await refresh(false);cleanerView();
+  if(asked&&cleanerChoice.reports(mine))notice(`Clean up with: ${state.cleanup?.pin?.label??'that computer'}.`); // ends the "Asking…" notice, which stays by itself
 }
 async function chooseComputer(id){
   const label=id?computers?.find(c=>c.id===id)?.label??'that computer':'';
@@ -294,9 +351,12 @@ async function chooseComputer(id){
   let done=false;try{await call('sconnect-pin',{id});done=true;}catch{}finally{choosing=false;}
   await refresh(false);speechView();chooserView();accountView();
   if(done)notice(`Transcribe with: ${routeText(state.route)}.`); // the route now in use, as the row shows it
+  if(done&&id)api.call('sconnect-check').catch(()=>{}); // its speech model, for the note
 }
 function environmentView(){accountView();if(!$('relay-text'))return;$('relay-text').textContent=relayText();$('relay-badge').textContent=state.relayRunning?'Relay on':'Relay off';}
 // App updates: main owns the state; progress arrives as its own event so the Settings page is never rebuilt.
+// Local language model row: what main last saw of the saved address (state.languageModel). Settings asks for a fresh check when it opens.
+function modelView(){const box=$('llm-status'),m=state.languageModel;if(box)box.textContent=!m?'':m.state==='ok'?`Connected to ${m.host}.`:m.state==='offline'?`Offline: can't reach ${m.host}. Dictation gets light cleanup until it answers.`:'';}
 function updateView(){
   const box=$('update-body'),u=state.update;if(!box||!u)return;
   const status=!u.enabled?'Updates install from inside NutType only in the released Windows and Linux apps.'
@@ -334,8 +394,9 @@ function settings(){
   ${section('Vocabulary and cleanup',
     row('Your dictionary',`${words} ${words===1?'word':'words'}. Names and terms spelled your way.`,button('Open dictionary','go-dictionary'))+
     row('Cleanup level and cloud cleanup','How much NutType edits, per kind of app.',`<button type="button" data-page="styles">Open Style</button>`)+
-    row('Apply after each dictation','A transform that runs on every dictation.',select('autoTransform',[['','Off'],...state.transforms.map(x=>[x.id,x.name])],s.autoTransform),'autoTransform')+
-    row('Local language model','For cleanup, spoken edits, transforms and meeting summaries. An OpenAI-compatible URL on your own machine or private network. Public endpoints are rejected.',input('llmUrl',s.llmUrl,'url','class="wide" placeholder="http://127.0.0.1:1234/v1"'),'llmUrl')+
+    row('Apply after each dictation','A transform that runs on every dictation of 5 seconds or longer.',select('autoTransform',[['','Off'],...state.transforms.map(x=>[x.id,x.name])],s.autoTransform),'autoTransform')+
+    row('Clean up with','Which language model cleans up a dictation of 5 seconds or longer. Another computer gets the dictation\'s text, your dictionary\'s spellings and the style for the kind of app (email, work, personal or other), never audio and never text from other apps.<span id="cleanup-with-note" class="note" aria-live="polite"></span>',`<select id="cleanup-with"></select>${button('↻','cleanup-with-refresh','','id="cleanup-with-refresh" class="icon" aria-label="Ask again" title="Ask again"')}`,'cleanup-with')+
+    row('Local language model','For cleanup, spoken edits, transforms and meeting summaries. An OpenAI-compatible URL on your own machine or private network. Public endpoints are rejected.<span id="llm-status" class="note" aria-live="polite"></span>',input('llmUrl',s.llmUrl,'url','class="wide" placeholder="http://127.0.0.1:1234/v1"'),'llmUrl')+
     row('Model ID','<span id="llm-models">Find models asks the server above what it has loaded.</span>',`${input('llmModel',s.llmModel)}${button('Find models','find-models')}`,'llmModel'))}
   ${section('General',
     row('Theme','',select('theme',[['system','System'],['light','Light'],['dark','Dark']],s.theme),'theme')+
@@ -351,7 +412,7 @@ function settings(){
     row('Excluded apps','One per line. NutType refuses dictation in matching app names or window titles.',input('excludedApps',s.excludedApps.join('\n'),'textarea','class="wide"'),'excludedApps'))}
   ${section('Updates',`<div id="update-body"></div>`)}
   ${section('Data',row('Your data travels with you','Backups exclude device tokens and audio files.',`${button('Export preferences','export')}${button('Export with notes/history','export-content')}${button('Restore backup','import')}`))}`;
-  loadModels().catch(()=>{});drawMicrophones().catch(error=>notice(error.message,true));updateView();loadComputers();
+  loadModels().catch(()=>{});drawMicrophones().catch(error=>notice(error.message,true));updateView();loadComputers();loadCleaners();modelView();api.call('llm-status').catch(()=>{});
   if(state.loginNote){const note=document.createElement('small');note.className='warning';note.textContent=state.loginNote;$('startup-row').querySelector('.t3-row-text').append(note);}
   for(const field of document.querySelectorAll('[data-shortcut]')){field.onclick=()=>{if(!field.classList.contains('capturing')&&!field.saving)shortcutCapture(field);};field.onkeydown=event=>{if(!event.repeat&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&!event.shiftKey&&['Enter',' '].includes(event.key)&&!field.classList.contains('capturing')&&!field.saving){event.preventDefault();shortcutCapture(field);}};}
 }
@@ -492,7 +553,8 @@ document.addEventListener('click',async event=>{
     if(action==='delete-recovery'){if(confirm('Delete this saved recording?')){await call('recovery-delete',{name:id});await refresh();}return;}
     if(action.startsWith('delete-')){const collection=action.slice(7);if(!id)return;if(confirm(`Delete this ${collection==='history'?'dictation':collection==='devices'?'device pairing':'entry'}?`)){await call('entry-delete',{collection,id});if(collection==='notes'&&selectedNote===id)selectedNote='';if(collection==='meetings'&&selectedMeeting===id)selectedMeeting='';await refresh();}return;}
     switch(action){
-      case 'retry-recovery':{const result=await call('recovery-retry',{name:id});await refresh();if(result?.warning)notice(result.warning,true);break;}
+      // The warning shows before the refresh: the main process worded it for this moment, and a refresh takes time.
+      case 'retry-recovery':{const result=await call('recovery-retry',{name:id});if(result?.warning)notice(result.warning,true);await refresh();break;}
       case 'import-meeting':await call('meeting-import');await refresh();break;
       case 'import-calendar':await call('calendar-import');await refresh();break;
       case 'ask-meetings':{const result=await call('meetings-chat',{question:$('all-meetings-question').value});$('all-meetings-answer').textContent=result.text;break;}
@@ -547,11 +609,12 @@ document.addEventListener('click',async event=>{
         $('llm-models').textContent=models.length?`Loaded: ${models.join(', ')}`:'No models loaded.';if(models[0]&&!field.value.trim()){field.value=models[0];await saveField(field);}break;} // a chosen model ID is never replaced
       case 'sconnect-sign-in':case 'sconnect-cancel':case 'sconnect-sign-out':case 'sconnect-retry':case 'sconnect-open':await call(action);break;
       case 'transcribe-with-refresh':await loadComputers();break;
+      case 'cleanup-with-refresh':await loadCleaners();break;
       case 'forget-speech-token':await queueSave(async()=>{await call('speech-token',{token:''});await refresh(false);speechView();notice('Speech server token removed.');});break; // queued: a token save still running must not land after it
       case 'cloud-pair':notice('Finish sign-in in your browser if it opens…');await call('cloud-pair',{code:$('cloud-code').value});await refresh();notice('Cloud relay paired.');break;
       case 'cloud-sign-in':notice('Finish sign-in in your browser…');await call('cloud-sign-in');await refresh();notice('Signed in to cloud relay.');break;
       case 'cloud-select':await call('cloud-select',{selected:!state.cloud.selected});await refresh();break;
-      case 'cli-cleanup-on':{const body=$('cloud-cleanup-body');if(body)body.innerHTML='<p class="muted">Checking Codex sign-in…</p>';try{await call('cli-cleanup-on');}finally{await refresh();}break;}
+      case 'cli-cleanup-on':{const body=$('cloud-cleanup-body');if(body)body.innerHTML=`<p class="muted">Checking ${id==='claude'?'Claude Code':'Codex'} sign-in…</p>`;try{await call('cli-cleanup-on',{provider:id});}finally{await refresh();}break;}
       case 'cli-cleanup-off':await call('cli-cleanup-off');await refresh();break;
       case 'share-on':{const body=$('share-body');if(body)body.innerHTML='<p class="muted">Checking Tailscale…</p>';try{await call('share-on');}finally{await refresh();}break;}
       case 'share-off':{try{const result=await call('share-off');notice(result.message);}finally{await refresh();}break;}
@@ -602,13 +665,13 @@ $('undo-rewrite').onclick=async()=>{try{
   notice('Original words restored.');
 }catch{}};
 api.on('navigate',next=>navigate(next));api.on('error',message=>notice(message,true));
-api.on('changed',()=>refresh(!['scratchpad','settings','meetings','sharing','environments','transforms'].includes(page)).then(()=>{speechView();environmentView();if(!!state.sconnect?.signedIn!==computersSignedIn)loadComputers();else chooserView();if(page==='sharing'){shareCard();if(!state.pairAvailable&&pairView){pairView=null;pairCard();}else if(!pairView)pairCard();}updateView();if($('models-body'))return loadModels();}).catch(()=>{}));
+api.on('changed',()=>refresh(!['scratchpad','settings','meetings','sharing','environments','transforms'].includes(page)).then(()=>{speechView();environmentView();if(!!state.sconnect?.signedIn!==computersSignedIn){loadComputers();loadCleaners();}else{chooserView();cleanerView();}if(page==='sharing'){shareCard();if(!state.pairAvailable&&pairView){pairView=null;pairCard();}else if(!pairView)pairCard();}updateView();if($('models-body'))return loadModels();}).catch(()=>{}));
 api.on('update-progress',({bytes})=>$('update-progress')?.setAttribute('value',bytes));
 // Every download end (success, failure or cancel, also one started before a reload) refreshes the Models card.
 api.on('models-changed',()=>{if($('models-body'))loadModels().catch(()=>{});});
 api.on('model-progress',({id,bytes})=>{modelProgress[id]=bytes;const row=[...document.querySelectorAll('[data-model]')].find(node=>node.dataset.model===id);row?.querySelector('progress')?.setAttribute('value',bytes);});
 document.addEventListener('input',event=>{if(event.target.id==='model-search'){modelQuery=event.target.value;drawModelList();}});
-document.addEventListener('change',event=>{if(event.target.dataset.setting)saveField(event.target);if(event.target.id==='transcribe-with')chooseComputer(event.target.value);if(event.target.id==='floatingButton')call('floating-button',{on:event.target.checked}).catch(()=>{});if(event.target.id==='model-language'){modelLanguage=event.target.value;drawModelList();}if(event.target.id==='model-sort'){modelSort=event.target.value;drawModelList();}});
+document.addEventListener('change',event=>{if(event.target.dataset.setting)saveField(event.target);if(event.target.id==='transcribe-with')chooseComputer(event.target.value);if(event.target.id==='cleanup-with')chooseCleaner(event.target.value);if(event.target.id==='floatingButton')call('floating-button',{on:event.target.checked}).catch(()=>{});if(event.target.id==='model-language'){modelLanguage=event.target.value;drawModelList();}if(event.target.id==='model-sort'){modelSort=event.target.value;drawModelList();}});
 api.on('level',level=>{$('level').value=level;document.body.style.setProperty('--level',level);});
 const applyStatus=value=>{document.body.dataset.phase=value.phase;document.querySelectorAll('[data-action="record-draft"]').forEach(control=>control.disabled=value.phase!=='idle');$('status').textContent=value.message;$('stop').hidden=!['recording','starting'].includes(value.phase);$('cancel').hidden=value.phase==='idle';$('record-top').disabled=value.phase!=='idle';$('paste-latest').disabled=value.phase!=='idle'||!state?.canPaste;$('undo-rewrite').disabled=value.phase!=='idle'||!state?.canUndo;};
 api.on('status',applyStatus);

@@ -28,7 +28,7 @@ test('rewrite that resumes after quit began stays refused: idle, Cancel allowed,
   const mainUrl = new URL('../src/main.mjs', import.meta.url).href;
   const stubs = {
     electron: 'export const app=globalThis.quitTestApp; export const globalShortcut={unregisterAll(){}}; export const BrowserWindow={},ipcMain={},session={},dialog={},clipboard={},ClipboardItem={},Tray={},Menu={},nativeImage={},nativeTheme={},desktopCapturer={},shell={},safeStorage={},screen={};',
-    './core/llm.mjs': 'export const rewrite=globalThis.quitTestRewrite,modelsAt=()=>{},localEndpoint=()=>{};',
+    './core/llm.mjs': 'export const rewrite=globalThis.quitTestRewrite,modelsAt=()=>{},localEndpoint=()=>{},checkModel=async()=>null,modelHealth=()=>null,onModelChange=()=>{},cleanupPrompt=()=>"";',
   };
   const hooks = registerHooks({
     resolve(specifier, context, next) {

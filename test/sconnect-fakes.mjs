@@ -32,7 +32,7 @@ export async function startFakes({ nut, hostTokens }) {
   // Control state: ctl fields steer the fakes; n counts calls.
   const ctl = {}, n = {};
   const reset = () => {
-    Object.assign(ctl, { list: null, wrongToken: null, pending: 1, sub: 'user_a', refresh: 'ok', complete: true, expiresIn: 3600, trickle: false, envs: ['env-a'], connect: 'ok', relay401: 0, discovery: 'ok', app: 'ok', app401: 0, holdToken: false, holdApp: false });
+    Object.assign(ctl, { list: null, wrongToken: null, pending: 1, sub: 'user_a', refresh: 'ok', complete: true, expiresIn: 3600, trickle: false, envs: ['env-a'], connect: 'ok', relay401: 0, discovery: 'ok', app: 'ok', app401: 0, holdToken: false, holdApp: false, gateway: false, relayStatus: 0, refreshDelay: 0 });
     for (const k of Object.keys(n)) delete n[k];
     n.app = { 'env-a': [], 'env-b': [] };
   };
@@ -64,7 +64,10 @@ export async function startFakes({ nut, hostTokens }) {
       if (f.grant_type === 'refresh_token' && f.client_id === 'cli' && f.refresh_token === refreshToken) {
         count('refresh');
         if (ctl.refresh === 'invalid_grant') return send(res, 400, { error: 'invalid_grant' });
-        return send(res, 200, issue(ctl.refresh === 'nosub' ? null : ctl.refresh === 'othersub' ? 'user_z' : ctl.sub));
+        // The renewal counts from here (the old refresh token is dead), however late the answer leaves.
+        const renewed = issue(ctl.refresh === 'nosub' ? null : ctl.refresh === 'othersub' ? 'user_z' : ctl.sub);
+        if (ctl.refreshDelay) await new Promise(resolve => setTimeout(resolve, ctl.refreshDelay));
+        return send(res, 200, renewed);
       }
       errors.push(`clerk token form ${JSON.stringify(f)}`);
       return send(res, 400, { error: 'invalid_request' });
@@ -78,6 +81,7 @@ export async function startFakes({ nut, hostTokens }) {
     const body = await readBody(req), url = req.url;
     if (url === '/v1/client/dpop-token') {
       count('relayToken');
+      if (ctl.relayStatus) return send(res, ctl.relayStatus, { error: 'unavailable' }); // the relay itself in trouble
       const f = formOf(body), jkt = dpop(req, relay + url, undefined);
       const want = { grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange', subject_token_type: 'urn:ietf:params:oauth:token-type:jwt', requested_token_type: 'urn:ietf:params:oauth:token-type:access_token', resource: relay, scope: 'environment:connect', client_id: 't3-mobile' };
       for (const [k, v] of Object.entries(want)) if (f[k] !== v) errors.push(`dpop-token ${k}=${f[k]}`);
@@ -99,6 +103,7 @@ export async function startFakes({ nut, hostTokens }) {
       if (!relayTokens.has(rt)) return send(res, 401, { error: 'invalid_token' });
       if (JSON.parse(body).clientProofKeyThumbprint !== jkt || relayTokens.get(rt) !== jkt) errors.push('connect thumbprint');
       const id = m[1];
+      if (typeof ctl.connect === 'number') return send(res, ctl.connect, { reason: 'other' }); // a refusal that is not "link gone"
       // Real relay: link gone is 403 RelayEnvironmentConnectNotAuthorizedError, reason environment_link_not_found.
       if (!ctl.envs.includes(id)) return send(res, 403, { _tag: 'RelayEnvironmentConnectNotAuthorizedError', code: 'environment_connect_not_authorized', reason: 'environment_link_not_found', traceId: 'trace' });
       const credential = crypto.randomBytes(9).toString('base64url'); credentials.set(credential, { id, jkt });
@@ -110,6 +115,8 @@ export async function startFakes({ nut, hostTokens }) {
   for (const id of ['env-a', 'env-b']) {
     const origin = await serve(async (req, res) => {
       const body = await readBody(req), url = req.url;
+      // A tunnel with nothing behind it answers every path itself, with a page and no JSON.
+      if (ctl.gateway) { count(`gateway:${id}`); return res.writeHead(ctl.gateway === 'page' ? 200 : 530, { 'content-type': 'text/html' }).end('<html><body>error code: 1033</body></html>'); }
       if (url === '/.well-known/t3/environment') { count(`discovery:${id}`); return send(res, 200, { environmentId: ctl.discovery === 'mismatch' ? 'env-x' : id, label: id }); }
       if (url === '/oauth/token') {
         count(`envToken:${id}`);
@@ -129,6 +136,9 @@ export async function startFakes({ nut, hostTokens }) {
         n.app[id].push({ path: url.slice(13), bytes: body.length, app: req.headers['x-nuttype-app'] ?? '', language: req.headers['x-nuttype-language'] ?? '', vocabulary: req.headers['x-nuttype-vocabulary'] ?? '' });
         if (ctl.holdApp) { ctl.holdApp = false; await hold(); }
         if (ctl.app === 'down') return send(res, 502, { error: 'upstream_unavailable' });
+        if (ctl.app === 'untrusted') return send(res, 502, { error: 'upstream_untrusted' }); // the agent refuses the listener it found
+        if (ctl.app === 'page') return res.writeHead(200, { 'content-type': 'text/html' }).end('<html><body>Please wait</body></html>');
+        if (ctl.app === 'old' && url === '/apps/nuttype/v1/status') return send(res, 404, { error: 'Not found.' }); // a NutType from before the status route
         if (ctl.app === 'redirect') return res.writeHead(302, { location: `${clerk}/redirect` }).end();
         if (ctl.app === 'big') return send(res, 200, JSON.stringify({ text: 'x'.repeat(2_100_000) }));
         if (ctl.app === 'stall') { res.writeHead(200, { 'content-type': 'application/json', 'content-length': '100' }); res.write('{"te'); return; }

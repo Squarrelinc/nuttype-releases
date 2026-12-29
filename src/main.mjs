@@ -13,7 +13,7 @@ import { SOURCE_URL } from './core/speech-source.mjs';
 import { validateAudio, wav, readSavedWav } from './core/audio.mjs';
 import { processText } from './core/pipeline.mjs';
 import { collision, insights, isSensitive, saveNoteVersion, wordCount, spellingCorrection } from './core/text.mjs';
-import { rewrite, modelsAt, localEndpoint } from './core/llm.mjs';
+import { rewrite, modelsAt, localEndpoint, checkModel, modelHealth, onModelChange, cleanupPrompt } from './core/llm.mjs';
 import { createDesktop } from './platform/desktop.mjs';
 import { kwinDock, BAR_TITLE, barMoving } from './platform/kwin.mjs';
 import { placeBar, snapBar, barShape, barSize } from './platform/bar.mjs';
@@ -21,11 +21,12 @@ import { parseTranscript, parseCalendar, meetingEvidence, transcribeSpeakers } f
 import { startRelay, createRelayServer, pairDevice, relayService, tokenHash } from './relay.mjs';
 import { QUIT_SAFE, createHost } from './sconnect/host.mjs';
 import { createClient } from './sconnect/client.mjs';
+import { removeFile } from './sconnect/state.mjs';
 import { Pairing } from './core/pairing.mjs';
 import qrcodegen from './vendor/qrcodegen.mjs';
 import { RelayHost, ShareConsent, findTailscale, runner, identity } from './core/share.mjs';
 import { transcribeAudio, serverOrigin, routePlan } from './core/remote.mjs';
-import { CliCleanup, CODEX } from './core/cli-cleanup.mjs';
+import { CliCleanup, CODEX, CLAUDE } from './core/cli-cleanup.mjs';
 import { CloudConsent } from './core/cloud-consent.mjs';
 import { Updater, relaunchCommand } from './core/update.mjs';
 import { CLOUD_FILE, parsePairingCode, checkStorage, readCloud, writeCloud, newPending, dropToken, cloudTranscribe, bind, signIn } from './core/cloud.mjs';
@@ -46,7 +47,7 @@ const tailscaleRun=(()=>{
 const NO_TAILSCALE='Install Tailscale and sign in to share.';
 // Test only (QA emulator): QR pairing on the loopback relay at this URL, with the QA app's scheme.
 const testPairUrl=testMode?process.env.NUTTYPE_TEST_PAIR_URL:undefined;
-let pairing,sconnect,sconnectClient;
+let pairing,sconnect,sconnectClient,cleanupClient;
 let updater,updateTarget,updateQuitting=false,aiWork=0;
 // Meeting language-model and speaker work: no status phase, so the update's busy check counts it here.
 const AI_WORK=new Set(['meetings-chat','meeting-skill','meeting-diarize','meeting-summary','meeting-chat']);
@@ -59,6 +60,9 @@ const loginItem={path:process.env.PORTABLE_EXECUTABLE_FILE??process.execPath,arg
 const startHidden=process.argv.includes('--hidden')||(process.platform==='darwin'&&app.getLoginItemSettings().wasOpenedAtLogin);
 // Cloud cleanup through the user's Codex CLI (opt-in, desktop dictation only). Tests point it at a fake launcher.
 const cli=new CliCleanup(testMode&&process.env.NUTTYPE_TEST_CODEX?{find:()=>({command:process.execPath,args:[process.env.NUTTYPE_TEST_CODEX],node:true})}:{});
+const claudeCli=new CliCleanup({route:'claude',...(testMode&&process.env.NUTTYPE_TEST_CLAUDE?{find:()=>({command:process.execPath,args:[process.env.NUTTYPE_TEST_CLAUDE],node:true})}:{})});
+// The two sign-in routes of cloud cleanup. `also`: what that program sends besides the dictation; the consent dialog says it.
+const SIGN_IN={codex:{...CODEX,cli,signIn:'Codex',also:'Codex also sends your global Codex instructions (AGENTS.md), as in every Codex session.'},claude:{...CLAUDE,cli:claudeCli,signIn:'Claude Code',also:'Claude Code also sends your system version and the path of a temporary folder, which holds your user name.'}};
 // Every phase-busy refusal a shortcut can hit: the shortcut handler must not reset the active phase to idle.
 const busyError=message=>Object.assign(new Error(message),{busy:true});
 // Managed model files are verified before the worker opens them (src/core/models.mjs).
@@ -73,6 +77,7 @@ const send=(channel,data)=>{for(const window of [hub,overlay])if(window&&!window
 const quitting=()=>!!(sconnect?.quitting||kwin?.quitting||clipboardQuit);
 const setStatus=(phase,message)=>{if(phase!=='idle'&&(quitting()||updateQuitting))throw new Error('NutType is quitting.');status={phase,message};send('nuttype:status',{...status,raised});};
 const broadcast=()=>send('nuttype:changed',{});
+onModelChange(broadcast); // Settings and the footer follow the language model's state
 // One rule for a model file chosen by path: an existing regular file ending in .gguf (any case).
 const isModelFile=file=>file.toLowerCase().endsWith('.gguf')&&!!fs.statSync(file,{throwIfNoEntry:false})?.isFile();
 const samePath=(a,b)=>!!a&&!!b&&(process.platform==='win32'?path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase():path.resolve(a)===path.resolve(b));
@@ -122,7 +127,56 @@ function cloudState(){
   return {available,paired:!!value.pairing,pending:!!value.pending,selected:!!(value.pairing&&value.selected),relay:relay?new URL(relay).host:'',name:value.pairing?.name??'',signedIn:!!relay&&typeof value.tokens?.[relay]==='string'};
 }
 // sconnect client state (Transcribe with): no network. Signed out or no client: nothing pinned.
-const sconnectState=()=>sconnectClient?.status()??{signedIn:false,pin:null,pinNote:null};
+const sconnectState=()=>sconnectClient?{...sconnectClient.status(),seen:sconnectClient.seen()}:{signedIn:false,pin:null,pinNote:null,seen:null};
+// History: who transcribed (via, empty for this computer) and with which speech model. An older NutType there reports no model.
+const ranOn=transcript=>({via:transcript.via??'',model:transcript.model??''});
+// Clean up with: who cleans up a dictation. A sign-in route (Codex, Claude Code) stands only on its consent file and another computer only on the cleanup
+// client's pin; both live outside nuttype.json, so no backup or restore can send text anywhere. nuttype.json holds only Off.
+// kind: codex, claude, computer, local (this computer's language model), or off: chosen, or nothing to clean up with (no language
+// model set here and nothing else chosen), so a dictation asks nobody and says nothing about a missing model.
+// unread: a cleanup pin file is there but names no computer for now (sign-in files that cannot be read, sign-in gone, no
+// sign-in client in this start), or its folder cannot be looked into. A computer may be the choice and would come back, so
+// no model is asked in its place, whatever nuttype.json says: the user chooses again (Off and This computer remove the pin).
+const UNREAD='Clean up with: the chosen computer could not be read. Choose again in Settings.';
+// No sign-in host yet (before the start is done): no folder to look into.
+const pinHidden=()=>{if(!sconnect)return false;try{return !!fs.statSync(path.join(sconnect.stateDir,'cleanup-pin.json'),{throwIfNoEntry:false});}catch{return true;}};
+const cleanupState=()=>{
+  const c=cleanupClient?{...cleanupClient.status(),seen:cleanupClient.seen()}:{signedIn:false,pin:null,pinNote:null,seen:null},s=store.state.settings,local=!!(s.llmUrl&&s.llmModel);
+  const kind=consent?.current()?.provider??(c.pin?'computer':pinHidden()?'unread':store.state.cleanupWith==='off'||!local?'off':'local');
+  return {...c,available:!!cleanupClient,local,kind,...(kind==='unread'&&{pinNote:UNREAD})};
+};
+// Clean up with: each choice asked gets the next number. Nothing waits its turn: a choice still on its way (a computer being
+// asked, Codex in its test) writes nothing once a newer one was asked, so the last one asked decides.
+let asked=0;
+const CHANGED='Clean up with changed meanwhile.';
+// A dictation's warning is worded when it is shown, not when its run failed: with a sign-in route on by then (a newer
+// On, whose test can pass seconds later), it does not say that cloud cleanup is off.
+const worded=warning=>consent.current()?warning?.replace(/Cloud cleanup (is|was turned) off\./,CHANGED):warning;
+// The cleanup computer's choice goes, at once: nothing is waited for. No sign-in client (none in this build, or it did not
+// start): the file itself goes, or a later start would send dictations to that computer again. The folder is the one the
+// sign-in keeps its state in (the host says which: not the same on every system). Only a folder that is not there has
+// nothing to remove: one that cannot be looked at stops the change.
+const unpinCleanup=()=>{if(cleanupClient)cleanupClient.unpin();else if(fs.statSync(sconnect.stateDir,{throwIfNoEntry:false}))removeFile(sconnect.stateDir,'cleanup-pin.json');};
+// The cleanup of one dictation: processText's options, and told(warning) for when the user has seen that warning (the
+// cleanup computer's outage is reported once, client.mjs). Another computer gets the dictation's text and the cleanup
+// rules: level, language, preferred spellings, and the kind of app with its style (owner's decision, as Codex gets them).
+// Never nearby text from other apps, an app's name or a window title: the payload carries none.
+function cleaner(duration){
+  const c=cleanupState();let failure;
+  // Which computer is chosen cannot be read: no model is asked in its place, and the user reads why.
+  if(c.kind==='unread')return {options:{duration,cloud:async()=>{throw new Error(`${UNREAD} Light cleanup applied.`);}},told(){}};
+  // ready: asked right before the text goes to this computer's language model. Another choice made meanwhile, or another
+  // model set there, keeps it here.
+  if(c.kind!=='computer'){
+    const {llmUrl,llmModel}=store.state.settings;
+    return {options:{cloud:consent.cloudFor(),duration,off:c.kind==='off',ready(){const s=store.state.settings;if(cleanupState().kind!=='local'||s.llmUrl!==llmUrl||s.llmModel!==llmModel)throw new Error('Clean up with changed during this dictation. Light cleanup applied.');}},told(){}};
+  }
+  const cloud=async(payload,signal)=>{
+    try{return await cleanupClient.rewrite({environmentId:c.pin.id,text:payload.dictation,prompt:cleanupPrompt(payload.level,store.state.dictionary,{category:payload.category,style:payload.style,language:payload.language}),signal});}
+    catch(error){if(signal?.aborted)throw error;failure=error;throw Object.assign(new Error(`Cleanup on ${c.pin.label} unavailable: ${error.message} Light cleanup applied.`),{repeat:error.repeat});}
+  };
+  return {options:{cloud,duration},told(warning){if(failure?.shown&&warning?.includes(failure.message))failure.shown();}};
+}
 // host: the pinned computer's label; '' plans the route without it.
 const currentRoute=(host=(s=>s.unreadable?CHOSEN:s.pin?.label)(sconnectState()))=>routePlan({settings:store.state.settings,credential:speechCredential(),cloud:!!cloudSelected(),sconnect:host});
 // meeting: chunks stay off sconnect (this computer, or the cloud relay or speech server as before).
@@ -137,7 +191,7 @@ const transcribe=(audio,vocabulary,signal,{meeting=false}={})=>{
   const cloud=cloudSelected(),st=meeting?{}:sconnectState(),pin=st.pin;
   return transcribeAudio({settings:store.state.settings,credential:speechCredential(),local:payload=>{const request=speech.request('transcribe',payload);if(!signal||signal.aborted)return request;ownSpeech++;let counted=true;const done=()=>{if(counted){counted=false;ownSpeech--;}};signal.addEventListener('abort',done,{once:true});return request.finally(()=>{signal.removeEventListener('abort',done);done();});},audio,vocabulary,signal,cloud:cloud?options=>cloudTranscribe({cloud,...options,onSignIn:cloudSignedOut}):undefined,sconnect:st.unreadable?unreadable:pin?{host:pin.label,transcribe:options=>sconnectClient.transcribe({...options,environmentId:pin.id})}:undefined});
 };
-function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,liveShortcuts:!!desktop?.liveBind,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),floatingAvailable:barDocks,loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?{...sconnect.status(),...sconnectState()}:null,route:{...(({kind,fallback,note,host})=>({kind,fallback,note,host}))(currentRoute()),unpinned:currentRoute('').kind},update:updater?.state(),cloudCleanup:consent?.current()?{label:CODEX.label,company:CODEX.company,modelLabel:CODEX.modelLabel}:null};}
+function publicState(){const state=store.snapshot();state.devices=state.devices.map(({id,name,createdAt})=>({id,name,createdAt}));return {...state,status,recovery:store.recovery,models:discoverModels(path.join(dataRoot(),'models')),insights:insights(state.history),microphones:priorityOf(state),platform:process.platform,nativeInput:!!desktop,liveShortcuts:!!desktop?.liveBind,relayRunning:!!relayHost?.server,share:relayHost?.state()??{},pairAvailable:!!relayHost?.live(relayHost.server),floatingAvailable:barDocks,loginNote,canPaste:!!lastDictation,canUndo:!!lastTransform,undoDestination:lastTransform?.destination,speechTokenSet:speechTokenSet(),cloud:cloudState(),sconnect:sconnect?{...sconnect.status(),...sconnectState()}:null,route:{...(({kind,fallback,note,host})=>({kind,fallback,note,host}))(currentRoute()),unpinned:currentRoute('').kind},update:updater?.state(),languageModel:state.settings.llmUrl?modelHealth(state.settings.llmUrl):null,cleanup:cleanupState(),cloudCleanup:(route=>route?{label:route.label,company:route.company,modelLabel:route.modelLabel}:null)(SIGN_IN[consent?.current()?.provider])};}
 function showHub(page){hub.show();hub.focus();if(page)hub.webContents.send('nuttype:navigate',page);}
 // The dictation bar (one window, src/renderer/overlay.mjs): its page picks the mode, main sizes, places and shows it.
 // raised: a dictation or a message needs the bar, so it shows even with the resting pill switched off.
@@ -322,34 +376,37 @@ async function finishRecording(payload){
   const recoveryFile=persistAudio(audio.samples,'f32');
   const controller=new AbortController();operation=controller;
   try{
-    {const plan=currentRoute();setStatus('processing',{sconnect:`Transcribing on ${plan.host} through sconnect…`,cloud:'Transcribing through cloud relay…',server:'Transcribing on speech server…'}[plan.kind]??'Transcribing on your model…');}
+    {const plan=currentRoute();setStatus('processing',{sconnect:`Transcribing on ${plan.host} through sconnect…`,cloud:'Transcribing through cloud relay…',server:'Transcribing on speech server…'}[sconnectState().seen?.state==='offline'?'local':plan.kind]??'Transcribing on your model…');}
     const transcript=await transcribe(audio.samples.buffer,store.state.dictionary.map(x=>x.word),controller.signal);
     if(!owns(controller))return {cancelled:true};
-    let result;
+    let result,clean;
     if(current.mode==='command'){
       const source=current.context.selection||lastDictation.text;
       setStatus('rewriting','Applying your edit…');
       const text=await rewrite(source,`Apply this spoken editing instruction: ${transcript.text}. Return only edited source text.`,store.state.settings,{signal:controller.signal});
       result={text,raw:source,command:transcript.text,warning:''};
-    }else result=await processText(transcript.text,store.snapshot(),current.context,controller.signal,{cloud:consent.cloudFor()});
-    if(transcript.warning&&!result.warning)result.warning=transcript.warning;
+    }else{clean=cleaner(audio.duration);result=await processText(transcript.text,store.snapshot(),current.context,controller.signal,clean.options);}
+    // No warning replaces another: an outage is reported once, so that one report must reach the user.
+    result.warning=worded(result.warning); // history keeps these words
+    if(transcript.warning)result.warning=[transcript.warning,result.warning].filter(Boolean).join(' ');
     if(!owns(controller))return {cancelled:true};
-    if(!result.text.trim()){setStatus('idle','No words recognized. Audio recovery saved.');return {text:'',warning:'No words recognized.'};}
+    if(!result.text.trim()){const none=[transcript.warning,'No words recognized.'].filter(Boolean).join(' ');transcript.shown?.();setStatus('idle',`${none} Audio recovery saved.`);return {text:'',warning:none};}
     let record;
     if(store.state.settings.historyDays>0){
-      record=store.add('history',{...result,duration:audio.duration,language:transcript.language,source:current.context.app||'NutType',elapsedMs:transcript.elapsedMs,...(store.state.settings.retainAudio?{audioFile:persistAudio(audio.samples)}:{})});
+      record=store.add('history',{...result,duration:audio.duration,language:transcript.language,source:current.context.app||'NutType',elapsedMs:transcript.elapsedMs,...ranOn(transcript),...(store.state.settings.retainAudio?{audioFile:persistAudio(audio.samples)}:{})});
     }
     lastDictation={text:result.text,context:current.context,at:Date.now(),id:record?.id};
     if(current.mode==='command')lastTransform=undefined;
     let destination;
     let warning=result.warning;
     const done=where=>{destination=where;if(current.mode==='command')lastTransform={original:result.raw,text:result.text,context:current.context,destination};};
-    if(current.destination==='external'&&store.state.settings.autoPaste&&(current.mode!=='command'||current.context.selection)){try{warning=await insertText(result.text,current.context,controller.signal,()=>done('external'))||warning;if(current.mode==='dictation')learnAfterInsertion(result.text,current.context);}catch(error){warning=error.message;}}
+    if(current.destination==='external'&&store.state.settings.autoPaste&&(current.mode!=='command'||current.context.selection)){try{warning=[await insertText(result.text,current.context,controller.signal,()=>done('external')),warning].filter(Boolean).join(' ');if(current.mode==='dictation')learnAfterInsertion(result.text,current.context);}catch(error){warning=[error.message,warning].filter(Boolean).join(' ');}} // the paste trouble first: it needs the user now
     else if(owns(controller)){hub.webContents.send('nuttype:transcript',{...result,destination:current.destination});if(current.destination!=='note')done('draft');}
     // Cancelled before any paste: Cancel already reported; the transcript stays in history, nothing else changes.
     if(!destination&&!owns(controller)){broadcast();return {cancelled:true};}
     removeAudio(recoveryFile);prune();broadcast();
-    if(owns(controller)){raised=!!warning;setStatus('idle',warning||'Words ready.');if(warning)send('nuttype:result',{...result,warning});}
+    warning=worded(warning); // again: the paste took time too
+    if(owns(controller)){transcript.shown?.();clean?.told(warning);raised=!!warning;setStatus('idle',warning||'Words ready.');if(warning)send('nuttype:result',{...result,warning});}
     return {...result,warning};
   }catch(error){
     if(owns(controller)){setStatus('idle',`${error.message} Recording saved for recovery.`);send('nuttype:result',{warning:error.message,recoveryFile});}
@@ -429,6 +486,34 @@ async function invoke(action,input={}){
       if(!sconnectClient)throw new Error('This build has no sign-in.');
       const id=input.id===''?'':boundedString(input.id,'Computer',128);
       try{return await sconnectClient.pin(id);}finally{broadcast();}
+    }
+    // Settings asks when it opens and on Refresh: is NutType on the chosen computer there, and which speech model does it use.
+    case 'sconnect-check':{if(!sconnectClient)return null;await sconnectClient.check();return sconnectClient.seen();}
+    // Clean up with: the account's other computers, each asked now whether NutType and a language model answer there.
+    case 'cleanup-computers':{if(!cleanupClient)throw new Error('This build has no sign-in.');try{return await cleanupClient.survey();}finally{broadcast();}}
+    // Off, this computer's language model, or another computer (pinned only after it says it has a language model). Each
+    // of them ends the Codex consent. Codex itself is turned on by cli-cleanup-on, behind its dialog.
+    case 'cleanup-with':{
+      if(input.kind==='computer'){
+        if(!cleanupClient)throw new Error('This build has no sign-in.');
+        const id=boundedString(input.id,'Computer',128);if(!id)throw new Error('Invalid request.');
+        const mine=++asked;
+        // Codex ends once that computer passed and before its pin exists: no pin waits behind a Codex consent that stays.
+        // Its file goes whether or not it can be read right now. A Codex choice still in its dialog, asked after this one, goes on.
+        try{await cleanupClient.pin(id,undefined,()=>{if(mine!==asked)throw new Error(CHANGED);consent.forget();});}finally{broadcast();}
+      }else if(input.kind==='off'||input.kind==='local'){
+        // All of it at once, with nothing waited for: from here on no dictation goes to Codex or to a cleanup computer.
+        // The choice is saved first: a save that fails changes nothing, so nothing else comes into force. Then the pin goes,
+        // readable right now or not. One that cannot be removed outranks this choice: that computer stays in use, Codex is
+        // left as it is, and the user hears why.
+        asked++;
+        store.update(s=>{s.cleanupWith=input.kind;});
+        unpinCleanup();
+        consent.disable();
+        // The automatic backup keeps no earlier choice: restored after damage to nuttype.json, it would undo this one.
+        store.redactBackup();
+      }else throw new Error('Invalid request.');
+      return true;
     }
     case 'record':await startRecording(input);return true;
     case 'stop':stopRecording();return true;
@@ -519,13 +604,27 @@ async function invoke(action,input={}){
     case 'choose-model':{const result=await dialog.showOpenDialog(hub,{properties:['openFile'],filters:[{name:'GGUF speech models',extensions:['gguf']}]});return result.canceled?'':result.filePaths[0];}
     case 'model-load':return speech.request('load',store.state.settings);
     case 'model-unload':return speech.request('unload');
-    case 'cli-detect':{const {codex}=await cli.detect();return {codex,current:!!consent.current(),blocked:codex?cli.blocked():null};}
+    case 'cli-detect':{const [{codex},{claude}]=await Promise.all([cli.detect(),claudeCli.detect()]);return {codex,claude,current:!!consent.current(),blocked:codex?cli.blocked():null,claudeBlocked:claude?claudeCli.blocked():null};}
+    // input.provider: claude for the Claude Code route; anything else is Codex.
     case 'cli-cleanup-on':{
-      const {codex}=await cli.detect();
-      if(!codex)throw new Error('No Codex CLI found.');
-      if(!codex.supported)throw new Error(`NutType has checked Codex CLI 0.172.0 only. Codex ${codex.version??'(unknown version)'} stays local.`);
-      const blocked=cli.blocked();if(blocked)throw new Error(blocked);
-      return consent.enable(async()=>(await dialog.showMessageBox(hub,{type:'question',buttons:['Cancel',`Send text to ${CODEX.company}`],defaultId:0,cancelId:0,message:`Use ${CODEX.label} (${CODEX.modelLabel}) for cleanup?`,detail:`Sends each dictation's text, never audio and never text from other apps, to ${CODEX.company} through your Codex sign-in (${CODEX.modelLabel}). Codex also sends your global Codex instructions (AGENTS.md), as in every Codex session. Phone dictation stays local. Turn off any time.`})).response===1);
+      const provider=input?.provider==='claude'?'claude':'codex',R=SIGN_IN[provider],seen=asked;
+      // A route chosen and refused (also a detection that throws) ends the consent that exists and any choice still on its
+      // way: its message says cloud cleanup stays off. Refused only after a newer choice was asked, it changes nothing.
+      const refuse=message=>{if(seen!==asked)throw new Error(CHANGED);asked++;consent.forget();throw new Error(message);};
+      const found=(await R.cli.detect().catch(error=>refuse(error.message)))[provider];
+      if(!found)refuse(`No ${R.label} found.`);
+      if(!found.version)refuse(`${R.label} did not report its version. Cloud cleanup stays off.`);
+      const blocked=R.cli.blocked();if(blocked)refuse(blocked);
+      let mine; // asked once its dialog says yes: a Cancel changes nothing for a choice on its way
+      const on=await consent.enable(async()=>{const yes=(await dialog.showMessageBox(hub,{type:'question',buttons:['Cancel',`Send text to ${R.company}`],defaultId:0,cancelId:0,message:`Use ${R.label} (${R.modelLabel}) for cleanup?`,detail:`Sends each dictation's text to ${R.company} through your ${R.signIn} sign-in (${R.modelLabel}), with your dictionary's spellings and the kind of app (email, work, personal or other) with its style. Never audio, never text from other apps. ${R.also} Phone dictation stays local. Turn off any time.`})).response===1;if(yes)mine=++asked;return yes;},
+        // The sign-in route takes over from a cleanup computer: if it is later turned off or refused, cleanup stays on this computer.
+        // The pin goes before the consent exists, so a quit in between leaves no pin behind the route. A pin that cannot be
+        // removed would get dictations again that day, so then the route stays off and the user hears why.
+        ()=>{if(mine!==asked)throw new Error(CHANGED);try{unpinCleanup();}catch(error){throw new Error(`${R.signIn} cleanup stays off: the cleanup computer's choice could not be removed (${error.message}).`);}},provider)
+        // "Kept local cleanup" is for a dictation. Here nothing was dictated, and a cleanup computer may still be chosen.
+        // An older choice that fails after a newer route came on says only that the choice changed: cloud cleanup is on.
+        .catch(error=>{if(mine&&mine!==asked&&consent.current())throw new Error(CHANGED);error.message=error.message.replace(/ Kept local cleanup\.$/,' Cloud cleanup stays off.');throw error;}).finally(broadcast);
+      return on;
     }
     case 'cli-cleanup-off':consent.disable();return true;
     case 'update-check':return updater?.check();
@@ -584,6 +683,8 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
     case 'model-stop-using':store.update(s=>{s.settings[input.role==='speaker'?'diarizationModelPath':'modelPath']='';});broadcast();return modelsState();
     case 'backends':return speech.request('devices');
     case 'llm-models':return modelsAt(input.url);
+    // Settings asks when it opens and after the address changes: one TCP connect, then every window shows the answer.
+    case 'llm-status':{const url=store.state.settings.llmUrl;return url?checkModel(url):null;}
     case 'entry-save':{
       const collection=input.collection;if(!['dictionary','snippets','transforms'].includes(collection))throw new Error('Invalid collection.');
       const entry={...input.entry,id:input.entry?.id||randomUUID()};
@@ -661,10 +762,10 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
     case 'recovery-retry':{
       if(status.phase!=='idle')throw new Error('Finish current action first.');
       const file=audioPath(boundedString(input.name,'Recovery name',100));if(fs.statSync(file).size>16000*4*300)throw new Error('Recovery recording too large.');
-      const buffer=fs.readFileSync(file),audio=buffer.buffer.slice(buffer.byteOffset,buffer.byteOffset+buffer.byteLength);validateAudio(audio);
+      const buffer=fs.readFileSync(file),audio=buffer.buffer.slice(buffer.byteOffset,buffer.byteOffset+buffer.byteLength),{duration}=validateAudio(audio);
       setStatus('processing','Recovering recorded words…');
       const controller=new AbortController();operation=controller;
-      try{const transcript=await transcribe(audio,[],controller.signal);if(controller.signal.aborted)return {cancelled:true};const result=await processText(transcript.text,store.snapshot(),{},controller.signal,{cloud:consent.cloudFor()});if(controller.signal.aborted)return {cancelled:true};if(!result.text.trim())return {text:'',warning:[transcript.warning,'No speech detected. Audio kept.'].filter(Boolean).join(' ')};if(transcript.warning&&!result.warning)result.warning=transcript.warning;if(store.state.settings.historyDays>0)store.add('history',{...result,duration:buffer.length/64000,source:'Recovered recording'});hub.webContents.send('nuttype:transcript',{...result,destination:'draft'});removeAudio(input.name);broadcast();return result;}finally{if(operation===controller){operation=undefined;setStatus('idle','Recovery finished.');}}
+      try{const transcript=await transcribe(audio,[],controller.signal);if(controller.signal.aborted)return {cancelled:true};const clean=cleaner(duration),result=await processText(transcript.text,store.snapshot(),{},controller.signal,clean.options);if(controller.signal.aborted)return {cancelled:true};if(!result.text.trim()){transcript.shown?.();return {text:'',warning:[transcript.warning,'No speech detected. Audio kept.'].filter(Boolean).join(' ')};}result.warning=worded(result.warning);if(transcript.warning)result.warning=[transcript.warning,result.warning].filter(Boolean).join(' ');if(store.state.settings.historyDays>0)store.add('history',{...result,duration:buffer.length/64000,source:'Recovered recording',...ranOn(transcript)});hub.webContents.send('nuttype:transcript',{...result,destination:'draft'});removeAudio(input.name);broadcast();transcript.shown?.();clean.told(result.warning);return result;}finally{if(operation===controller){operation=undefined;setStatus('idle','Recovery finished.');}}
     }
     case 'export':{
       const result=await dialog.showSaveDialog(hub,{defaultPath:'nuttype-backup.json',filters:[{name:'NutType backup',extensions:['json']}]});if(result.canceled)return false;
@@ -680,7 +781,8 @@ const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequen
       delete imported.microphonePriority;imported.settings.microphone=store.state.settings.microphone;if(store.state.microphonePriority)imported.microphonePriority=store.state.microphonePriority;
       const answer=await dialog.showMessageBox(hub,{type:'question',buttons:['Cancel','Replace app data'],defaultId:0,cancelId:0,message:'Replace NutType data with this backup?',detail:'Current data remains in local backup. Device pairings are not imported.'});if(answer.response!==1)return false;
       if(meeting)throw new Error('Stop the meeting before replacing app data.');
-      await relayHost.replaceData(()=>{imported.bar=store.state.bar;store.save(imported);});applyFloating();
+      // Clean up with stays as chosen here too: a backup never turns an Off back on.
+      await relayHost.replaceData(()=>{imported.bar=store.state.bar;imported.cleanupWith=store.state.cleanupWith;store.save(imported);});applyFloating();
       broadcast();return publicState();
     }
     case 'clear-history':{const files=store.state.history.map(x=>x.audioFile);store.update(s=>{s.history=[];});store.redactBackup();for(const name of files)removeAudio(name);broadcast();return true;}
@@ -791,16 +893,16 @@ else{
     try{store=new Store(dataRoot());}catch(error){dialog.showErrorBox('NutType data needs recovery',error.message);app.quit();return;}
     // Test only (desktop journey, NUTTYPE_TEST_HOLD_DOWNLOADS=1): downloads that stay open until cancelled, no network.
     const heldFetch=async(url,{signal})=>url===SOURCE_URL?new Response(fs.readFileSync(path.join(dataRoot(),'test-model-list.json'))):new Response(new ReadableStream({start(controller){controller.enqueue(new Uint8Array(1024));signal?.addEventListener('abort',()=>controller.error(new Error('aborted')));}}),{status:200});
-    consent=new CloudConsent({file:path.join(dataRoot(),'cloud-cleanup.json'),cli,onChange:broadcast});
+    consent=new CloudConsent({file:path.join(dataRoot(),'cloud-cleanup.json'),cli,claude:claudeCli,onChange:broadcast});
     // One relay service (one busy slot) for every listener the host opens.
     service=relayService({store,speech,onChange:broadcast});shareConsent=new ShareConsent(path.join(dataRoot(),'share.json'));
     relayHost=new RelayHost({run:tailscaleRun??(()=>Promise.reject(new Error(NO_TAILSCALE))),consent:shareConsent,service,settings:()=>store.state.settings,onChange:broadcast,pairOnLocal:!!testPairUrl,startServer:options=>startRelay({store,speech,service,onChange:broadcast,...options})});
     {const appServer=createRelayServer({store,speech,service,onChange:broadcast,agentToken:()=>sconnect?.bearer()});
     const dir=path.join(dataRoot(),'sconnect'),defaults=sconnectTest??sconnectDefaults();
-    sconnect=createHost({dir,defaults,appServer,openExternal:url=>shell.openExternal(url),onChange:broadcast,onSignOut:()=>sconnectClient?.reset(),log:line=>console.log(line)});
+    sconnect=createHost({dir,defaults,appServer,openExternal:url=>shell.openExternal(url),onChange:broadcast,onSignOut:()=>{sconnectClient?.reset();cleanupClient?.reset();},log:line=>console.log(line)});
     // The desktop client shares the host's sign-in: same Clerk client and token file, read through the host's queue.
     const {available,configured}=sconnect.status();
-    if(available&&configured){try{sconnectClient=createClient({dir:sconnect.stateDir,relay:defaults.relay,clerkBinding:{fapi:defaults.fapi,clientId:defaults.client},clerkToken:signal=>sconnect.clerkToken(signal),safe:safeStorage});}catch(error){console.log(`sconnect client: ${error.message}`);}}}
+    if(available&&configured){try{sconnectClient=createClient({dir:sconnect.stateDir,relay:defaults.relay,clerkBinding:{fapi:defaults.fapi,clientId:defaults.client},clerkToken:signal=>sconnect.clerkToken(signal),safe:safeStorage,onChange:broadcast});cleanupClient=createClient({dir:sconnect.stateDir,relay:defaults.relay,clerkBinding:{fapi:defaults.fapi,clientId:defaults.client},clerkToken:signal=>sconnect.clerkToken(signal),safe:safeStorage,onChange:broadcast,cleanup:true});}catch(error){console.log(`sconnect client: ${error.message}`);}}}
     pairing=relayHost.pairing=new Pairing({addDevice:name=>pairDevice(store,name),deviceExists:token=>store.state.devices.some(device=>device.hash===tokenHash(token)),live:listener=>relayHost.live(listener),admitting:()=>relayHost.live(relayHost.server),grant:()=>testPairUrl?'test':relayHost.grantId,generation:()=>relayHost.generation});
     // Read-only check: an entry Windows disabled, at an older path or without --hidden is reported, never rewritten.
     // Electron reports no arguments for Windows entries, so the Run value itself is read for --hidden.

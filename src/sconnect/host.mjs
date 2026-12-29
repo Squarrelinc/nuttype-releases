@@ -190,8 +190,8 @@ export function createHost({ dir, defaults, appServer, fetch = globalThis.fetch,
     await stopRun();
     set({ state: 'signing-out' });
     try {
-      // The client's pin and key go even if the unlink fails; a failed delete takes the retry path like a failed unlink.
-      for (const name of ['pin.json', 'client-key']) removeFile(dir, name);
+      // The clients' pins and key go even if the unlink fails; a failed delete takes the retry path like a failed unlink.
+      for (const name of ['pin.json', 'cleanup-pin.json', 'client-key']) removeFile(dir, name);
       if (readJson(dir, 'link.json')) await unlinkBounded();
       localCleanup();
       set({ state: 'signed-out' });

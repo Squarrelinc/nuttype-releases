@@ -8,11 +8,12 @@ import { Store, validateSettings, boundedString } from './core/store.mjs';
 import { collision } from './core/text.mjs';
 import { validateAudio } from './core/audio.mjs';
 import { processText } from './core/pipeline.mjs';
-import { rewrite } from './core/llm.mjs';
+import { rewrite, checkModel } from './core/llm.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import { takeLock, checkPrivateDir, relayOrigin, initCloud, loadHostKey, CloudDevices, Pairing, adminCommand, adminServer, adminRequest, HOST_TOKEN } from './core/cloud-host.mjs';
 import { startHostLink } from './host-link.mjs';
+import { speechModelName } from './core/models.mjs';
 
 export const tokenHash=token=>createHash('sha256').update(token).digest('hex');
 const transcribeError=name=>new Error(`Invalid ${name} header.`);
@@ -64,6 +65,9 @@ export function relayService({store,speech,onChange=()=>{}}){
     release(){busy=false;},
     async handle({device,method,path,headers,body}){
       if(method==='GET'&&path==='/v1/preferences'){const state=store.state;return {status:200,body:{dictionary:state.dictionary,snippets:state.snippets,transforms:state.transforms,settings:{language:state.settings.language,cleanup:state.settings.cleanup,styles:state.settings.styles}}};}
+      // The desktop's status check of this computer: small on purpose, so it never moves preferences.
+      // languageModel: one is set and its server answers now (a connect of at most 2 seconds), so another computer can offer it for cleanup.
+      if(method==='GET'&&path==='/v1/status'){const {modelPath,llmUrl,llmModel}=store.state.settings;return {status:200,body:{speechModel:speechModelName(modelPath),languageModel:!!(llmUrl&&llmModel)&&await checkModel(llmUrl).then(m=>m?.state==='ok',()=>false)}};}
       if(method!=='POST'||!POST_ROUTES.includes(path))return {status:404,body:{error:'Not found.'}};
       const ok=value=>({status:200,body:value});
       try{
@@ -90,10 +94,11 @@ export function relayService({store,speech,onChange=()=>{}}){
         const array=body.buffer.slice(body.byteOffset,body.byteOffset+body.length);
         const {samples,duration,silent}=validateAudio(array);
         if(silent)return ok(options?{text:'',language:'',elapsedMs:0}:{text:'',raw:'',warning:'No speech detected.'});
-        if(options){const transcript=await speech.request('transcribe',{...store.state.settings,...options,audio:samples.buffer});return ok({text:transcript.text,language:transcript.language,elapsedMs:transcript.elapsedMs});}
+        const model=speechModelName(store.state.settings.modelPath); // named before the work: the setting can change meanwhile
+        if(options){const transcript=await speech.request('transcribe',{...store.state.settings,...options,audio:samples.buffer});return ok({text:transcript.text,language:transcript.language,elapsedMs:transcript.elapsedMs,model});}
         const transcript=await speech.request('transcribe',{...store.state.settings,vocabulary:store.state.dictionary.map(x=>x.word),audio:samples.buffer});
-        const result=await processText(transcript.text,store.snapshot(),{app:String(headers['x-nuttype-app']??'').slice(0,200)});
-        if(result.text.trim()&&store.state.settings.historyDays>0)store.add('history',{...result,duration,source:device.name,language:transcript.language});
+        const result=await processText(transcript.text,store.snapshot(),{app:String(headers['x-nuttype-app']??'').slice(0,200)},undefined,{duration});
+        if(result.text.trim()&&store.state.settings.historyDays>0)store.add('history',{...result,duration,source:device.name,language:transcript.language,via:'',model});
         onChange();return ok(result);
       }catch(error){return {status:400,body:{error:error.message}};}
     },

@@ -1,6 +1,8 @@
 // Desktop client for a NutType relay used as speech server. Same private-host rule as language model.
 import net from 'node:net';
+import path from 'node:path';
 import { localEndpoint } from './llm.mjs';
+import { speechModelName } from './models.mjs';
 
 export const serverOrigin = url => new URL(localEndpoint(url)).origin;
 
@@ -30,7 +32,8 @@ export function vocabularyHeader(words = []) {
 export function transcriptOf(status, body) {
   if (status !== 200) throw new Error(`Speech server returns HTTP ${status}${typeof body?.error === 'string' ? ` (${body.error.slice(0, 200)})` : ''}.`);
   if (typeof body?.text !== 'string') throw new Error('Speech server returned no text.');
-  return { text: body.text, language: typeof body.language === 'string' ? body.language : '', elapsedMs: Number(body.elapsedMs) || 0 };
+  // model: the speech model's name, from a NutType new enough to report it.
+  return { text: body.text, language: typeof body.language === 'string' ? body.language : '', elapsedMs: Number(body.elapsedMs) || 0, ...(typeof body.model === 'string' && body.model ? { model: path.win32.basename(body.model).slice(0, 100) } : {}) };
 }
 
 export async function remoteTranscribe({ url, token, audio, vocabulary = [], language = 'auto', signal, fetcher = fetch, env = process.env }) {
@@ -63,19 +66,24 @@ export function routePlan({ settings, credential, cloud, sconnect }) {
 }
 
 // Caller abort rethrows; any other remote failure uses local model with warning. sconnect: {host, transcribe} or none.
-export async function transcribeAudio({ settings, credential, cloud, sconnect, local, audio, vocabulary = [], signal, fetcher = fetch }) {
-  const payload = { ...settings, vocabulary, audio };
+// via: who transcribed when it was not this computer. error.repeat: an outage already reported, so no second warning.
+export async function transcribeAudio({ settings, credential, cloud, sconnect, local: speech, audio, vocabulary = [], signal, fetcher = fetch }) {
+  // This computer's speech model is named before the work: the setting can change meanwhile.
+  const payload = { ...settings, vocabulary, audio }, own = speechModelName(settings.modelPath);
+  const local = async payload => ({ ...await speech(payload), ...(own ? { model: own } : {}) });
   const plan = routePlan({ settings, credential, cloud: !!cloud, sconnect: sconnect?.host });
-  const plain = () => remoteTranscribe({ url: settings.speechServer, token: credential.token, audio, vocabulary, language: settings.language, signal, fetcher });
+  const plain = async () => ({ ...await remoteTranscribe({ url: settings.speechServer, token: credential.token, audio, vocabulary, language: settings.language, signal, fetcher }), via: 'Speech server' });
   if (plan.kind === 'sconnect') {
-    try { return await sconnect.transcribe({ audio, vocabulary, language: settings.language, signal }); }
+    try { return { ...await sconnect.transcribe({ audio, vocabulary, language: settings.language, signal }), via: plan.host }; }
     catch (error) {
       if (signal?.aborted) throw error;
-      return { ...await local(payload), warning: `${plan.host} through sconnect unavailable: ${error.message} Used local model.` };
+      // shown: main calls it once the user has seen the warning; only then do later dictations stay quiet about that outage.
+      return { ...await local(payload), warning: error.repeat ? '' : `${plan.host} through sconnect unavailable: ${error.message} Used local model.`, ...(error.shown ? { shown: error.shown } : {}) };
     }
   }
   if (plan.kind === 'cloud') {
-    try { return await cloud({ audio, vocabulary, language: settings.language, signal, fallback: plan.fallback === 'server' ? plain : null }); }
+    // The cloud route's own fallback (the paired speech server) keeps its label.
+    try { return { via: 'Cloud relay', ...await cloud({ audio, vocabulary, language: settings.language, signal, fallback: plan.fallback === 'server' ? plain : null }) }; }
     catch (error) {
       if (signal?.aborted) throw error;
       return { ...await local(payload), warning: `Cloud relay unavailable: ${error.message} Used local model.` };
