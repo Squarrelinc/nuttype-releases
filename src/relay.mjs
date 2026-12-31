@@ -14,6 +14,7 @@ import os from 'node:os';
 import { takeLock, checkPrivateDir, relayOrigin, initCloud, loadHostKey, CloudDevices, Pairing, adminCommand, adminServer, adminRequest, HOST_TOKEN } from './core/cloud-host.mjs';
 import { startHostLink } from './host-link.mjs';
 import { speechModelName } from './core/models.mjs';
+import { RelayUpdater } from './core/relay-update.mjs';
 
 export const tokenHash=token=>createHash('sha256').update(token).digest('hex');
 const transcribeError=name=>new Error(`Invalid ${name} header.`);
@@ -58,16 +59,24 @@ const POST_ROUTES=['/v1/dictate','/v1/transcribe','/v1/rewrite','/v1/preferences
 const MAX_BODY=16000*4*300+65536;
 // Request handling shared by the HTTP route and the cloud host link: complete body in, {status, body} out.
 // One speech job at a time: callers take the busy slot before reading a POST body and release it after.
-export function relayService({store,speech,onChange=()=>{}}){
-  let busy=false;
+// version: this NutType's version, for other computers. updater: a managed relay host's RelayUpdater, or null where NutType updates another way.
+export function relayService({store,speech,onChange=()=>{},version='',updater=null}){
+  let busy=false,closing=false;
   return {
-    claim(){if(busy)return false;busy=true;return true;},
+    claim(){if(busy||closing)return false;busy=true;return true;},
     release(){busy=false;},
+    // Before an update's restart: no speech job starts from now on. True once none runs.
+    drain(){closing=true;return !busy;},
     async handle({device,method,path,headers,body}){
       if(method==='GET'&&path==='/v1/preferences'){const state=store.state;return {status:200,body:{dictionary:state.dictionary,snippets:state.snippets,transforms:state.transforms,settings:{language:state.settings.language,cleanup:state.settings.cleanup,styles:state.settings.styles}}};}
       // The desktop's status check of this computer: small on purpose, so it never moves preferences.
       // languageModel: one is set and its server answers now (a connect of at most 2 seconds), so another computer can offer it for cleanup.
-      if(method==='GET'&&path==='/v1/status'){const {modelPath,llmUrl,llmModel}=store.state.settings;return {status:200,body:{speechModel:speechModelName(modelPath),languageModel:!!(llmUrl&&llmModel)&&await checkModel(llmUrl).then(m=>m?.state==='ok',()=>false)}};}
+      if(method==='GET'&&path==='/v1/status'){const {modelPath,llmUrl,llmModel}=store.state.settings;return {status:200,body:{speechModel:speechModelName(modelPath),languageModel:!!(llmUrl&&llmModel)&&await checkModel(llmUrl).then(m=>m?.state==='ok',()=>false),version,canUpdate:!!updater,update:updater?.state()??null}};}
+      // Another computer asks this one to update itself. The request chooses nothing: the updater takes the latest public release.
+      if(method==='POST'&&path==='/v1/update'){
+        if(!updater)return {status:409,body:{error:'NutType on this computer cannot be updated from another computer.'}};
+        try{return {status:200,body:await updater.start()};}catch(error){return {status:400,body:{error:error.message}};}
+      }
       if(method!=='POST'||!POST_ROUTES.includes(path))return {status:404,body:{error:'Not found.'}};
       const ok=value=>({status:200,body:value});
       try{
@@ -143,7 +152,8 @@ export function createRelayServer({store,speech,host,tls,onChange=()=>{},service
     if(!device&&agentTrust&&/^Bearer [A-Za-z0-9_-]{32,512}$/.test(auth)){const own=sconnectAgentToken({port:server.address().port});if(own&&sameHash(tokenHash(token),tokenHash(own)))device={name:'sconnect'};}
     if(!device){reply(401,{error:'Pair this device with NutType first.'});return;}
     const request={device,method:req.method,path:req.url,headers:req.headers,body:Buffer.alloc(0)};
-    if(req.method==='GET'){const result=await service.handle(request);reply(result.status,result.body);return;}
+    // The update request has no body and needs no speech slot: it is answered like a GET.
+    if(req.method==='GET'||(req.method==='POST'&&req.url==='/v1/update')){const result=await service.handle(request);reply(result.status,result.body);return;}
     if(req.method!=='POST'||!POST_ROUTES.includes(req.url)){reply(404,{error:'Not found.'});return;}
     if(!service.claim()){reply(409,{error:'Speech engine busy. Retry after current dictation.'});return;}
     let timer;
@@ -170,6 +180,9 @@ export function pairDevice(store,name){
 }
 
 async function main([command,...args]){
+  const version=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
+  // The updater runs this in a new version before it switches to it: the relay's modules and the speech library must load on this computer.
+  if(command==='check'){(await import('transcribe-cpp')).version();console.log(version);return;}
   const directory=process.env.NUTTYPE_DATA_DIR;
   if(!directory)throw new Error('Set NUTTYPE_DATA_DIR to app-owned data directory.');
   // Admin clients talk to the running service over admin.sock; the service is the only writer of every data file.
@@ -199,12 +212,17 @@ async function main([command,...args]){
   const host=process.env.NUTTYPE_RELAY_HOST??'127.0.0.1';
   const tls=process.env.NUTTYPE_TLS_CERT&&process.env.NUTTYPE_TLS_KEY?{cert:fs.readFileSync(process.env.NUTTYPE_TLS_CERT),key:fs.readFileSync(process.env.NUTTYPE_TLS_KEY)}:undefined;
   if(host!=='127.0.0.1'&&host!=='::1'&&!tls)throw new Error('Non-loopback relay requires HTTPS certificate and key. Use Tailscale Serve for loopback proxying instead.');
-  const service=relayService({store,speech});
+  // Managed relay host (started by relay-launch.mjs): it replaces its own code when another computer asks.
+  const root=process.env.NUTTYPE_RELAY_ROOT,updater=root?new RelayUpdater({root,version,drain:()=>service.drain()}):null;
+  const service=relayService({store,speech,version,updater});
   const server=await startRelay({store,speech,host,tls,service,port:Number(process.env.NUTTYPE_RELAY_PORT??8754)});
   // Cloud and HTTP share one handler and one busy slot.
   if(cloud)startHostLink({...cloud,service,log:message=>console.log(message)});
   process.once('SIGINT',()=>speech.close().finally(()=>process.exit()));
   console.log(`NutType relay ready on port ${server.address().port}. Device tokens come from desktop pairing UI.${cloud?' Cloud mode: pair with "node src/relay.mjs pair <name>".':''}`);
+  updater?.confirm();
 }
 
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)main(process.argv.slice(2)).catch(error=>{console.error(error.message);process.exit(1);});
+// Started as a program, also through a link to its folder (a managed host's `current`): import.meta.url holds the real path.
+let program=false;try{program=import.meta.url===pathToFileURL(fs.realpathSync(process.argv[1])).href;}catch{}
+if(program)main(process.argv.slice(2)).catch(error=>{console.error(error.message);process.exit(1);});

@@ -122,6 +122,8 @@ try{
   // Test and development runs never update themselves: the card says so and Check for updates is refused.
   await page.locator('#update-body',{hasText:'only in the released Windows and Linux apps'}).waitFor();
   await assert.rejects(page.evaluate(()=>window.nuttype.call('update-check')),/Updates are off in this build/);
+  // Update all, not signed in: no other computers are listed and none is asked.
+  assert.deepEqual(await page.evaluate(()=>window.nuttype.call('update-computers')),[]);assert.deepEqual(await page.evaluate(()=>window.nuttype.call('update-all')),{asked:[],note:''});
   // The Windows start-at-sign-in warning attaches to this row; a missing id would stop Settings before Save is wired.
   assert.equal(await page.locator('#startup-row .t3-row-text').count(),1);
   await page.getByText('Your speech server · then this computer',{exact:true}).waitFor();

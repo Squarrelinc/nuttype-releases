@@ -50,7 +50,7 @@ test('relay transcribe returns raw text with desktop language and vocabulary, wr
   store.state.settings.modelPath=path.join(os.tmpdir(),'models',model.filename);
   assert.equal((await transcribeAudio({settings,credential,local:()=>{throw new Error('local used');},audio:speechAudio(),vocabulary:[]})).model,model.name);
   const get=async route=>(await fetch(url+route,{headers:{Authorization:`Bearer ${token}`}})).json();
-  assert.deepEqual(await get('/v1/status'),{speechModel:model.name,languageModel:false});
+  assert.deepEqual(await get('/v1/status'),{speechModel:model.name,languageModel:false,version:'',canUpdate:false,update:null});
   // A language model counts only while one is set and its server answers: by this word another computer offers this one for cleanup.
   const llm=http.createServer((_req,res)=>res.end('{}'));await new Promise(resolve=>llm.listen(0,'127.0.0.1',resolve));
   Object.assign(store.state.settings,{llmUrl:`http://127.0.0.1:${llm.address().port}/v1`,llmModel:'x'});

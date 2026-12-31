@@ -357,6 +357,42 @@ function environmentView(){accountView();if(!$('relay-text'))return;$('relay-tex
 // App updates: main owns the state; progress arrives as its own event so the Settings page is never rebuilt.
 // Local language model row: what main last saw of the saved address (state.languageModel). Settings asks for a fresh check when it opens.
 function modelView(){const box=$('llm-status'),m=state.languageModel;if(box)box.textContent=!m?'':m.state==='ok'?`Connected to ${m.host}.`:m.state==='offline'?`Offline: can't reach ${m.host}. Dictation gets light cleanup until it answers.`:'';}
+// Update all: the account's other computers (fleet), each with the version it reports. fleetAsked: what each one answered
+// to the last Update all. While an asked computer is not yet on its new version, the list is asked again every 10 s, for
+// 15 minutes at most and only while Settings shows. A relay host goes back to its old version when the new one stops in
+// its first 30 s (relay-launch.mjs): the questions go on for a minute after the new version first shows (seen).
+let fleet=null,fleetAsked=[],fleetBusy=false,fleetUntil=0,fleetTimer=0,fleetRun=0;
+const fleetAnswer=c=>fleetAsked.find(a=>a.id===c.id);
+const fleetWaiting=c=>{const a=fleetAnswer(c);return !!a?.to&&!c.update?.error&&Date.now()<fleetUntil&&(c.version!==a.to||Date.now()<a.seen+60_000);};
+// What the computers answered to a press of Update all. A wait from an earlier press stays, unless its computer now
+// answers with a new update or a refusal: a host that restarts is not asked, and a host in its first minute on the new
+// version answers "the latest release".
+function fleetAnswers(asked){
+  const waits=fleetAsked.filter(a=>!asked.some(n=>n.id===a.id&&(n.to||n.error))&&fleet?.some(c=>c.id===a.id&&fleetWaiting(c)));
+  fleetAsked=[...asked.filter(n=>!waits.some(w=>w.id===n.id)),...waits];fleetUntil=Date.now()+900_000;
+}
+// fresh: the user asks anew (Settings opens, Check for updates). Refusals and "the latest release" from the last Update
+// all end, so each row says what its computer says now; a wait goes on.
+async function loadFleet(fresh){
+  const run=++fleetRun;clearTimeout(fleetTimer);
+  if(fresh===true)fleetAsked=fleetAsked.filter(a=>a.to);
+  // Signed out: nothing of that account stays, whatever page shows.
+  if(!state.sconnect?.signedIn){fleet=null;fleetAsked=[];updateView();return;}
+  if(!$('update-body'))return;
+  // A list that arrives behind a newer question is dropped. No answer now: the last list stays, and a wait goes on.
+  try{const list=await api.call('update-computers');if(run!==fleetRun)return;fleet=list;}catch{if(run!==fleetRun)return;}
+  for(const c of fleet??[]){const a=fleetAnswer(c);if(a?.to&&c.version===a.to)a.seen??=Date.now();}
+  updateView();
+  if(fleet?.some(fleetWaiting))fleetTimer=setTimeout(loadFleet,10_000);
+}
+function fleetText(c){
+  const a=fleetAnswer(c);
+  return a?.error?`<span class="error">${html(a.error)}</span>`
+    :c.update?.error?`<span class="error">${html(c.update.error)}</span>`
+    :c.update||(fleetWaiting(c)&&c.version!==a.to)?`Updating to NutType ${html(c.update?.to??a.to)}…`
+    :c.state!=='ok'?html(c.why||'No answer.')
+    :`${c.version?`NutType ${html(c.version)}`:'An older NutType'}${a?.state==='current'?', the latest release.':c.canUpdate?'.':'. It updates on that computer.'}`;
+}
 function updateView(){
   const box=$('update-body'),u=state.update;if(!box||!u)return;
   const status=!u.enabled?'Updates install from inside NutType only in the released Windows and Linux apps.'
@@ -366,10 +402,13 @@ function updateView(){
     :u.checking?'Checking for updates…'
     :u.latest?`NutType ${html(u.latest.version)} is available (${megabytes(u.latest.size)}). Your data stays.`
     :'You have the latest version, as of the last check.';
-  const controls=!u.enabled?'':u.busy?`<progress id="update-progress" max="${u.latest?.size??1}" value="0"></progress>${button('Cancel download','update-cancel')}`
-    :u.ready?button('Restart to update','update-restart','','class="primary"')
-    :`${u.latest?button('Download update','update-download','','class="primary"'):''}${button('Check for updates','update-check','',u.checking?'disabled':'')}`;
-  box.innerHTML=row(`NutType ${html(u.version)}`,`<span aria-live="polite">${status}</span>`,`<div class="toolbar">${controls}</div>`);
+  // Update all takes the place of Download update when another computer can update itself: one button for this app and those computers.
+  const all=fleet?.some(c=>c.canUpdate)?button('Update all','update-all','',fleetBusy?'disabled':u.ready?'':'class="primary"'):'';
+  const controls=u.busy?`<progress id="update-progress" max="${u.latest?.size??1}" value="0"></progress>${button('Cancel download','update-cancel')}`
+    :u.ready?button('Restart to update','update-restart','',fleetBusy?'disabled':'class="primary"')+all // main refuses a restart while Update all still asks computers
+    :all+(u.enabled?`${!all&&u.latest?button('Download update','update-download','','class="primary"'):''}${button('Check for updates','update-check','',u.checking?'disabled':'')}`:'');
+  box.innerHTML=row(`NutType ${html(u.version)}`,`<span aria-live="polite">${status}</span>`,`<div class="toolbar">${controls}</div>`)
+    +(fleet??[]).map(c=>row(html(c.label),`<span aria-live="polite">${fleetText(c)}</span>`,'')).join('');
 }
 function settings(){
   const s=state.settings,words=state.dictionary.length,chooser=state.sconnect?.available;
@@ -412,7 +451,7 @@ function settings(){
     row('Excluded apps','One per line. NutType refuses dictation in matching app names or window titles.',input('excludedApps',s.excludedApps.join('\n'),'textarea','class="wide"'),'excludedApps'))}
   ${section('Updates',`<div id="update-body"></div>`)}
   ${section('Data',row('Your data travels with you','Backups exclude device tokens and audio files.',`${button('Export preferences','export')}${button('Export with notes/history','export-content')}${button('Restore backup','import')}`))}`;
-  loadModels().catch(()=>{});drawMicrophones().catch(error=>notice(error.message,true));updateView();loadComputers();loadCleaners();modelView();api.call('llm-status').catch(()=>{});
+  loadModels().catch(()=>{});drawMicrophones().catch(error=>notice(error.message,true));updateView();loadComputers();loadCleaners();loadFleet(true);modelView();api.call('llm-status').catch(()=>{});
   if(state.loginNote){const note=document.createElement('small');note.className='warning';note.textContent=state.loginNote;$('startup-row').querySelector('.t3-row-text').append(note);}
   for(const field of document.querySelectorAll('[data-shortcut]')){field.onclick=()=>{if(!field.classList.contains('capturing')&&!field.saving)shortcutCapture(field);};field.onkeydown=event=>{if(!event.repeat&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&!event.shiftKey&&['Enter',' '].includes(event.key)&&!field.classList.contains('capturing')&&!field.saving){event.preventDefault();shortcutCapture(field);}};}
 }
@@ -624,7 +663,8 @@ document.addEventListener('click',async event=>{
       case 'copy-share-url':await call('copy',{text:state.share.url});notice('Address copied.');break;
       case 'cloud-forget':if(confirm('Forget the cloud relay pairing on this computer? Also revoke this device on the relay host.')){await call('cloud-forget');await refresh();}break;
       case 'linux-input':await call('enable-linux-input');notice('Desktop input permission granted.');break;
-      case 'update-check':await call('update-check');break;
+      case 'update-check':try{await call('update-check');}finally{loadFleet(true);}break;
+      case 'update-all':{fleetBusy=true;updateView();let done;try{done=await call('update-all');}finally{fleetBusy=false;updateView();}fleetAnswers(done.asked);if(done.note)notice(done.note,true);await loadFleet();break;}
       case 'update-cancel':await call('update-cancel');break;
       case 'update-download':await call('update-download');break;
       case 'update-restart':await call('update-restart');break;
@@ -665,7 +705,7 @@ $('undo-rewrite').onclick=async()=>{try{
   notice('Original words restored.');
 }catch{}};
 api.on('navigate',next=>navigate(next));api.on('error',message=>notice(message,true));
-api.on('changed',()=>refresh(!['scratchpad','settings','meetings','sharing','environments','transforms'].includes(page)).then(()=>{speechView();environmentView();if(!!state.sconnect?.signedIn!==computersSignedIn){loadComputers();loadCleaners();}else{chooserView();cleanerView();}if(page==='sharing'){shareCard();if(!state.pairAvailable&&pairView){pairView=null;pairCard();}else if(!pairView)pairCard();}updateView();if($('models-body'))return loadModels();}).catch(()=>{}));
+api.on('changed',()=>refresh(!['scratchpad','settings','meetings','sharing','environments','transforms'].includes(page)).then(()=>{speechView();environmentView();if(!!state.sconnect?.signedIn!==computersSignedIn){loadComputers();loadCleaners();loadFleet();}else{chooserView();cleanerView();}if(page==='sharing'){shareCard();if(!state.pairAvailable&&pairView){pairView=null;pairCard();}else if(!pairView)pairCard();}updateView();if($('models-body'))return loadModels();}).catch(()=>{}));
 api.on('update-progress',({bytes})=>$('update-progress')?.setAttribute('value',bytes));
 // Every download end (success, failure or cancel, also one started before a reload) refreshes the Models card.
 api.on('models-changed',()=>{if($('models-body'))loadModels().catch(()=>{});});

@@ -3,7 +3,8 @@
 // (host.clerkToken), so a refresh never races the host's own. One operation at a time. The pin (pin.json) and the sealed
 // P-256 key (client-key) live in the sconnect dir; sign-out deletes both at its start (host signOutNow) and ends every
 // operation of the old sign-in (reset). A second client (cleanup: true) holds the computer whose language model cleans up
-// dictations: own pin (cleanup-pin.json), own sessions, same key.
+// dictations: own pin (cleanup-pin.json), own sessions, same key. A third (fleet: true) serves Update all: no pin, own
+// queue and sessions, so a dictation never waits behind an update request.
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { LoginRequired } from './clerk.mjs';
@@ -15,7 +16,7 @@ import { transcriptOf, vocabularyHeader } from '../core/remote.mjs';
 // call: every Clerk, relay, connect and token call. session: one speech request (long dictations). check: one whole
 // status check of the pinned computer. fresh: how long "offline" stands before the next dictation starts a new check.
 // rewrite: one cleanup request (the other computer's own limit for its language model is 60 seconds).
-export const TIMING = { call: 20_000, session: 400_000, check: 5_000, fresh: 30_000, rewrite: 70_000 };
+export const TIMING = { call: 20_000, session: 400_000, check: 5_000, fresh: 30_000, rewrite: 70_000, update: 40_000 };
 const ID = /^[A-Za-z0-9_-]{1,128}$/, ROUTE = /^\/v1(\/[A-Za-z0-9_-]+)+$/;
 const EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange', ACCESS = 'urn:ietf:params:oauth:token-type:access_token';
 const FORM = { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' };
@@ -33,6 +34,9 @@ const silent = r => (gateway(r) ? `That computer does not answer (HTTP ${r.statu
 const relayError = (r, refusal, outage = `sconnect does not answer (HTTP ${r.status}).`) => (r.status >= 500 ? down(outage) : new Error(refusal));
 // A name only, whatever the other computer sent: no path of either style reaches History.
 const modelName = value => (typeof value === 'string' ? path.win32.basename(value).slice(0, 100) : '');
+// What another computer says about updates goes to the Settings page: a version only as digits and dots, a reason as cut text.
+const versionText = value => (typeof value === 'string' && /^\d{1,9}(\.\d{1,9}){2}$/.test(value) ? value : '');
+const updateInfo = body => ({ version: versionText(body.version), canUpdate: body.canUpdate === true, update: versionText(body.update?.to) ? { to: body.update.to, error: typeof body.update.error === 'string' ? body.update.error.slice(0, 200) : '' } : null });
 
 /** An https origin (lowercase host, default port dropped, no path, query or fragment). loopbackHttp (tests): http on 127.0.0.1 or localhost too. */
 export function origin(raw, loopbackHttp, what) {
@@ -77,12 +81,13 @@ const within = (promise, signal) => new Promise((resolve, reject) => {
  * dir: sconnect state dir. relay: build-time relay origin. clerkBinding: build-time {fapi, clientId} the Clerk record must name. clerkToken(signal): the host's queued Clerk read. safe: Electron
  * safeStorage. issuer: the relay link.json must name (the host's relay; tests run the fake relay on another address).
  * cleanup: the client for "Clean up with": its own pin file, and a computer counts only while it reports a language model.
+ * fleet: the client for Update all: it has no pin, so it never reads, records or clears one.
  * Injectable for tests: fetch, now, env, timing, loopbackHttp.
  */
-export function createClient({ dir, relay, issuer = relay, clerkBinding, clerkToken, safe, cleanup = false, fetch = globalThis.fetch, now = Date.now, env = process.env, platform = process.platform, timing = TIMING, loopbackHttp = false, onChange = () => {} }) {
+export function createClient({ dir, relay, issuer = relay, clerkBinding, clerkToken, safe, cleanup = false, fleet = false, fetch = globalThis.fetch, now = Date.now, env = process.env, platform = process.platform, timing = TIMING, loopbackHttp = false, onChange = () => {} }) {
   relay = origin(relay, loopbackHttp, 'sconnect address'); issuer = origin(issuer, loopbackHttp, 'sconnect address');
   timing = { ...TIMING, ...timing };
-  const pinFile = cleanup ? 'cleanup-pin.json' : 'pin.json', chooser = cleanup ? 'Clean up with' : 'Transcribe with';
+  const pinFile = fleet ? null : cleanup ? 'cleanup-pin.json' : 'pin.json', chooser = cleanup ? 'Clean up with' : 'Transcribe with';
   // Memory only: what the pinned computer last answered ({ id, state, why, model, at, outage }) and the check in flight.
   let seen = null, checking = null;
   // state 'error': the computer may be there, but a check or a dictation hit sign-in or pin trouble or a refusal; dictation
@@ -159,7 +164,7 @@ export function createClient({ dir, relay, issuer = relay, clerkBinding, clerkTo
   const user = () => signedInUser(dir, issuer, clerkBinding);
   /** The pinned computer, only for the user who pinned it. */
   function pinned() {
-    const p = readJson(dir, pinFile), u = user();
+    const p = pinFile && readJson(dir, pinFile), u = user();
     return p && typeof p.environmentId === 'string' && ID.test(p.environmentId) && typeof p.label === 'string' && p.label && u && p.userId === u ? { id: p.environmentId, label: p.label } : null;
   }
   const ownId = () => readJson(dir, 'environment.json')?.environmentId;
@@ -340,7 +345,7 @@ export function createClient({ dir, relay, issuer = relay, clerkBinding, clerkTo
     }
   }
   // What NutType on a computer says of itself (its status: speech model name, and whether it has a language model), as
-  // saw() takes it: [state, why, model].
+  // saw() takes it: [state, why, model], then for the Update all list { version, canUpdate, update }.
   async function ask(env, signal) {
     const r = await send(env.id, 'GET', '/v1/status', { signal });
     const body = tryJson(r), why = absent(r, env.label);
@@ -350,7 +355,7 @@ export function createClient({ dir, relay, issuer = relay, clerkBinding, clerkTo
     if (old || (r.status === 200 && typeof body.speechModel === 'string')) {
       // Cleanup there needs a language model. Without one, every dictation would wait for a refusal: counted as no answer.
       if (cleanup && body.languageModel !== true) return ['offline', old ? `NutType on ${env.label} is too old to say whether it has a language model.` : `${env.label} has no language model that answers.`];
-      return ['ok', '', modelName(body.speechModel)];
+      return ['ok', '', modelName(body.speechModel), updateInfo(body)];
     }
     if (r.status === 200) return ['offline', `${env.label} gave no NutType answer.`]; // some page in the way
     return ['error', `NutType on ${env.label} refused: ${typeof body.error === 'string' && body.error ? body.error.slice(0, 200) : `HTTP ${r.status}`}`];
@@ -388,7 +393,30 @@ export function createClient({ dir, relay, issuer = relay, clerkBinding, clerkTo
       if (answer && pinned()?.id === env.id) saw(env.id, ...answer);
       answers.set(env.id, answer);
     }
-    return all.map(env => ({ ...env, state: answers.get(env.id)?.[0] ?? 'unknown', why: answers.get(env.id)?.[1] ?? '' }));
+    return all.map(env => ({ ...env, state: answers.get(env.id)?.[0] ?? 'unknown', why: answers.get(env.id)?.[1] ?? '', ...answers.get(env.id)?.[3] }));
+  }
+
+  // Asks a computer from the survey to update itself to the latest release (its /v1/update: the request chooses nothing).
+  // Its answer: { state: 'current' | 'updating', to }. It updates after the answer; its status then tells how that went.
+  // That answer waits for the computer's own look at GitHub: the limit is timing.update.
+  async function update(env, signal) {
+    const r = await send(env.id, 'POST', '/v1/update', { ms: timing.update, signal });
+    const body = tryJson(r), why = absent(r, env.label);
+    if (why) throw down(why);
+    if (r.status === 200 && (body.state === 'current' || body.state === 'updating')) return { state: body.state, to: versionText(body.to) };
+    throw new Error(r.status === 200 ? `${env.label} gave no NutType answer.` : `NutType on ${env.label} refused: ${typeof body.error === 'string' && body.error ? body.error.slice(0, 200) : `HTTP ${r.status}`}`);
+  }
+  // Update all: the list, then each computer that can update itself is asked, one after the other. The whole round
+  // belongs to the sign-in at the call, taken before anything is awaited: a sign-out ends it, and no computer of a later
+  // sign-in is asked. Resolves with what each one answered: { id, state, to } or { id, error }.
+  async function updateAll() {
+    const round = gen.signal, asked = [];
+    for (const env of await survey(round)) {
+      if (!env.canUpdate) continue;
+      asked.push({ id: env.id, ...await op(round, all => update(env, all)).catch(error => ({ error: error.message })) });
+      round.throwIfAborted();
+    }
+    return asked;
   }
 
   function startCheck() {
@@ -423,6 +451,8 @@ export function createClient({ dir, relay, issuer = relay, clerkBinding, clerkTo
     environments: others,
     /** The same list, each with { state: 'ok' | 'offline' | 'error' | 'unknown', why } from a question asked now. */
     survey,
+    /** Update all: asks each computer of that list that can update itself. Resolves with [{ id, state: 'current' | 'updating', to } | { id, error }]. */
+    updateAll,
     pin: (id, signal, before) => op(signal, all => pin(id, all, before)),
     /** Removes the pin whatever the sign-in files say: no sign-in check and no read of the pin, so one that cannot be read now is not left to count later. At once, not in the queue: Off never waits behind a request. A pin on its way is the caller's to stop (pin's before). Throws when the file cannot be removed. */
     unpin: () => { removeFile(dir, pinFile); note = null; },

@@ -46,6 +46,8 @@ Speaker names are editable. Optional local Sortformer detects up to four speaker
 
 **Updates.** The released Windows portable exe and Linux AppImage check the public repo `Squarrelinc/nuttype-releases` 15 seconds after start and every 12 hours, or when you press Settings → Updates → Check for updates. Download update fetches the new file from GitHub into the folder that holds NutType and checks its size and SHA-256 against the release. NutType keeps working; it never restarts by itself. Restart to update checks once more that the download is still the latest release, then quits. A small helper waits until NutType and its launcher have exited, replaces the old file in one step under the same name (shortcuts and Start at sign-in keep working) and starts it. If the new file cannot take the old one's place, the old one stays and starts again. Your data stays. Restart refuses while you record or work. Updating needs write access to that folder, and on Windows it needs PowerShell; where either is missing or blocked by policy, download the new version from GitHub. The Windows exe is not code-signed, so the check is the same as a manual download from GitHub. The updater trusts the folder that holds NutType, as the exe itself does: anyone who can write there can change NutType either way. Development runs (`npm start`) never update themselves. The first build with the updater is a manual download.
 
+**Update all.** Signed in, Settings → Updates also lists your other computers with the NutType version each one reports. When one of them is a relay host that updates itself (below), Update all takes the place of Download update. One press looks for a newer release, starts this app's download and asks each such computer to install the latest release. The request carries nothing: that computer takes the release from GitHub and checks it by itself. The list then shows how each update goes; while Settings is open it asks again every 10 seconds, for 15 minutes at most, and for a minute after the new version first shows: a host goes back to its old version when the new one stops early, and then shows why. A refusal stays until you check for updates or open Settings again. A sign-out ends the round and empties the list. A relay host takes no dictation while it restarts, so a dictation in that moment uses this computer. Restart to update stays your own press; it waits until every computer was asked. NutType desktop apps on your other computers update on those computers.
+
 ### Cloud cleanup (optional)
 
 Cleanup is local by default. If Codex CLI is installed and signed in with a personal ChatGPT plan (Free, Go, Plus, Pro), Style → Cloud cleanup offers **Use Codex CLI (Luna, low)**. After you confirm a dialog and a short test run passes, the text of each desktop dictation of 5 seconds or longer goes to OpenAI through your own Codex sign-in, and the cleaned text comes back. With it go the cleanup rules, your dictionary's spellings (the whole list up to 4,000 characters, whether or not the dictation uses them) and the kind of app (email, work, personal or other) with its style. Audio never leaves your machine, and neither does text from other apps: nearby text only shapes formatting locally. Phone dictation, spoken edits, transforms and meeting features stay local. Turn it off on the same card. Settings → Clean up with shows the same choice: Codex there opens the same dialog, and any other entry turns Codex off. The consent lives in its own file in the data folder, so exports and Restore backup never carry it.
@@ -58,7 +60,7 @@ Limits you accept by turning it on:
 - A few Codex tools cannot be removed by configuration (`exec`, `wait`, `apply_patch`, MCP resource reads); with the settings above every call fails, and `test/cli-real.mjs` checks this.
 - Cleaned text is pasted without a preview when auto-paste is on, so text that misleads the model could change your words.
 - Each dictation takes about 5-15 seconds and counts against your ChatGPT plan's Codex usage.
-- NutType's settings for Codex were audited against Codex CLI 0.172.0. Other Codex versions get the same settings, unchecked. A version that refuses one of them fails its run, and cleanup stays local. A version that accepts them but has a feature they do not turn off is not covered. `NUTTYPE_REAL_CLI=1 node test/cli-real.mjs` repeats the check on the installed version; it uses your Codex sign-in and plan usage.
+- NutType's settings for Codex were audited against Codex CLI 0.172.0. Other Codex versions get the same settings, unchecked. A version that refuses one of them fails its run, and that dictation gets local cleanup. A version that accepts them but has a feature they do not turn off is not covered. `NUTTYPE_REAL_CLI=1 node test/cli-real.mjs` repeats the check on the installed version; it uses your Codex sign-in and plan usage.
 
 **Claude Code.** The same card offers **Use Claude Code (Haiku 5.5)** when Claude Code is installed and signed in through claude.ai with a personal Claude plan (Pro or Max). Dialog, test run, scope, what goes out, Off and consent file are the same as for Codex, and only one of the two sign-ins is on at a time. Confirming the dialog for one ends the other at once; if the one you chose is refused or its test run fails, cloud cleanup is off until you choose again. A cleanup computer you chose stays chosen until a sign-in has passed its test. Each sign-in has its own queue, so while you switch from one to the other a run of each can overlap. The text goes to Anthropic through your own Claude Code sign-in. Each dictation is one `claude -p` run, the way T3 Code starts Claude Code for a one-shot answer.
 
@@ -176,6 +178,29 @@ Relay listens on loopback by default. Use an existing authorized Tailscale HTTPS
 ```sh
 NUTTYPE_DATA_DIR=/path/to/nuttype-data npm run relay
 ```
+
+### Relay host that updates itself (Linux)
+
+A relay installed from a release's relay bundle replaces its own code when a device that may use it asks (`POST /v1/update`): any paired device, and any device signed in to the account through sconnect, phones included. The desktop app sends it from Settings → Updates → Update all. Each release holds `NutType-<version>-relay-linux-x64.tar.gz`: the relay's code and its packages for Linux x64. The host needs Node 22 or newer.
+
+One-time setup, in a folder of your choice (the root):
+
+```sh
+mkdir -p versions data && chmod 700 data
+tar -xzf NutType-<version>-relay-linux-x64.tar.gz -C versions   # after checking it against SHA256SUMS
+mv versions/nuttype-relay-<version> versions/<version>
+ln -s versions/<version> current
+```
+
+Run the launcher as the service, with the root as its working folder: `NUTTYPE_DATA_DIR=<root>/data node current/src/relay-launch.mjs`. Relay commands (`pair`, `devices`, `revoke`, `init-cloud`) run from the root too: `NUTTYPE_DATA_DIR=<root>/data node current/src/relay.mjs <command>`.
+
+- The host decides what to install: the relay bundle of the latest public release, checked against that release's SHA-256. The request cannot name a version or an address. Phones on the cloud relay cannot ask.
+- It installs only a newer version that is still the latest release after the download, and only after the bundle unpacked whole and its code and speech library loaded on this computer.
+- Once the new version is in place, the host takes no new dictation, waits for a running one to finish, then restarts.
+- A new version that stops within its first 30 seconds is taken back: the earlier version runs again, `GET /v1/status` says why, and that version is not tried a second time.
+- The version before the current one stays in `versions/` as a way back by hand: point `current` at it and restart the service.
+- Any other exit of the relay is passed on, so the service manager's own restart rule applies.
+- A relay started with `npm run relay` or `node src/relay.mjs` never updates itself.
 
 ### Speech server for desktop
 

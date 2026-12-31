@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 import { Store } from '../src/core/store.mjs';
-import { startRelay, pairDevice } from '../src/relay.mjs';
+import { startRelay, pairDevice, relayService } from '../src/relay.mjs';
 import { routePlan, transcribeAudio } from '../src/core/remote.mjs';
 import { createClient, origin } from '../src/sconnect/client.mjs';
 import { createHost } from '../src/sconnect/host.mjs';
@@ -21,7 +21,7 @@ const safe = (available = true) => ({
   encryptString: text => Buffer.from(`sealed:${text}`),
   decryptString: buf => { const text = buf.toString(); if (!text.startsWith('sealed:')) throw new Error('not sealed'); return text.slice(7); },
 });
-let store, nut, fakes, heard, dir, host, n = 0, unlinkStatus, unlinks;
+let store, nut, fakes, heard, dir, host, n = 0, unlinkStatus, unlinks, updater;
 const clients = [], wait = () => new Promise(resolve => setTimeout(resolve, 5));
 // The host's config wants https names: its Clerk calls go to the fake Clerk, its relay unlink (sign-out) answers here.
 const CLERK = 'https://clerk.example.test', RELAY = 'https://relay.example.test';
@@ -30,7 +30,9 @@ const hostFetch = (url, init) => url.startsWith(RELAY) ? (unlinks++, Promise.res
 before(async () => {
   store = new Store(path.join(work, 'nut'));
   heard = [];
-  nut = await startRelay({ store, port: 0, speech: { request: async (_action, data) => { heard.push(data); return { text: 'sconnect words', language: data.language, elapsedMs: 1 }; } } });
+  const speech = { request: async (_action, data) => { heard.push(data); return { text: 'sconnect words', language: data.language, elapsedMs: 1 }; } };
+  // A relay host that can update itself: each test sets what its updater says (updater).
+  nut = await startRelay({ store, port: 0, speech, service: relayService({ store, speech, version: '0.1.60', updater: { state: () => updater.state, start: async () => updater.start() } }) });
   fakes = await startFakes({ nut, hostTokens: { 'env-a': pairDevice(store, 'Host A agent'), 'env-b': pairDevice(store, 'Host B agent') } });
 });
 after(() => { fakes.close(); nut.close(); nut.closeAllConnections(); fs.rmSync(work, { recursive: true, force: true }); });
@@ -46,6 +48,7 @@ const pinA = () => writeJson(dir, 'pin.json', { environmentId: 'env-a', label: '
 const dictate = (c, environmentId = 'env-a') => c.transcribe({ audio: audio(), environmentId });
 beforeEach(() => {
   fakes.reset(); fakes.ctl.envs = ['env-a', 'env-b']; heard.length = 0; clients.length = 0; unlinkStatus = 200; unlinks = 0;
+  updater = { state: null, start: () => ({ state: 'current', version: '0.1.60' }) };
   dir = path.join(work, `sconnect-${++n}`);
   host = createHost({ dir, defaults: { relay: RELAY, fapi: CLERK, client: 'cli' }, appServer: {}, platform: 'win32', fetch: hostFetch, cloudflaredOverride: path.join(work, 'no-cloudflared.exe'), label: 'Test PC', onSignOut: () => { for (const c of clients) c.reset(); } });
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -648,5 +651,62 @@ test('Clean up with: a second client with its own pin; only a computer whose lan
   await host.signOut();
   for (const name of ['pin.json', 'cleanup-pin.json', 'client-key']) assert.equal(fs.existsSync(path.join(dir, name)), false, name);
   assert.equal(c.status().pin, null);
+  assert.deepEqual(fakes.errors, []);
+});
+
+test('Update all: its own client without a pin; the list carries each version and update state in checked shapes; one round asks each computer that can update itself and belongs to the sign-in at its start', async () => {
+  const c = client({ fleet: true }), speech = client(); pinA();
+  const info = async () => (await c.survey()).map(e => [e.id, e.state, e.version, e.canUpdate, e.update]);
+  assert.deepEqual(await info(), [['env-a', 'ok', '0.1.60', true, null], ['env-b', 'ok', '0.1.60', true, null]]);
+  updater.state = { to: '0.1.61', error: 'x'.repeat(300) };
+  assert.deepEqual((await info())[0][4], { to: '0.1.61', error: 'x'.repeat(200) }, 'a reason is cut');
+  updater.state = { to: '0.1.61', error: 5 }; assert.deepEqual((await info())[0][4], { to: '0.1.61', error: '' });
+  // Only a version in digits and dots passes: anything else there shows nothing.
+  for (const bad of [{ to: '<b>0.1.61</b>', error: '' }, { to: 61 }, 'updating', { error: 'no version' }]) { updater.state = bad; assert.equal((await info())[0][4], null, JSON.stringify(bad)); }
+  updater.state = null;
+  // No pin: this client neither shows nor clears the Transcribe with choice, also when that computer left the account.
+  assert.equal(c.status().pin, null); fakes.ctl.envs = ['env-b']; assert.deepEqual((await info()).map(e => e[0]), ['env-b']);
+  assert.equal(speech.status().pin.id, 'env-a'); fakes.ctl.envs = ['env-a', 'env-b'];
+  // The request carries nothing: that computer takes the latest release by itself.
+  const updates = () => ['env-a', 'env-b'].flatMap(id => fakes.n.app[id]).filter(x => x.path === '/v1/update').map(x => x.bytes);
+  const answer = async () => (await c.updateAll())[1];
+  assert.deepEqual(await c.updateAll(), [{ id: 'env-a', state: 'current', to: '' }, { id: 'env-b', state: 'current', to: '' }]); assert.deepEqual(updates(), [0, 0]);
+  updater.start = () => ({ state: 'updating', from: '0.1.60', to: '0.1.61' }); assert.deepEqual(await answer(), { id: 'env-b', state: 'updating', to: '0.1.61' });
+  updater.start = () => ({ state: 'updating', to: '../0.1.61' }); assert.deepEqual(await answer(), { id: 'env-b', state: 'updating', to: '' });
+  // A refusal, or an answer that is not NutType's, is that computer's answer: the round goes on to the next one.
+  updater.start = () => { throw new Error('NutType 0.1.61 stopped right after the update.'); };
+  assert.deepEqual(await c.updateAll(), ['A', 'B'].map(x => ({ id: `env-${x.toLowerCase()}`, error: `NutType on Host ${x} refused: NutType 0.1.61 stopped right after the update.` })));
+  updater.start = () => ({ state: 'done' }); assert.deepEqual(await answer(), { id: 'env-b', error: 'Host B gave no NutType answer.' });
+  // Only a computer that says it can update itself is asked: an older NutType has no status route, and one that is off says nothing.
+  const sent = updates().length;
+  fakes.ctl.app = 'old'; assert.deepEqual((await info())[0], ['env-a', 'ok', '', false, null]); assert.deepEqual(await c.updateAll(), []);
+  fakes.ctl.app = 'down'; assert.deepEqual(await c.updateAll(), []); assert.equal(updates().length, sent); fakes.ctl.app = 'ok';
+  // Its own queue: while a computer is slow to answer the update request, a dictation through the other client goes on.
+  const held = Promise.withResolvers(), reached = Promise.withResolvers();
+  const slow = client({ fleet: true, fetch: (url, init) => String(url).endsWith('/v1/update') ? (reached.resolve(), held.promise.then(() => fetch(url, init))) : fetch(url, init) });
+  const waiting = slow.updateAll(); await reached.promise;
+  assert.equal((await dictate(speech)).text, 'sconnect words'); held.resolve(); assert.equal((await waiting).length, 2);
+  // The round belongs to the sign-in at the call. A sign-out right after the call, or between two computers, ends it:
+  // nobody is asked under the next sign-in (the sign-in files stay here, as after signing in again).
+  const before = updates().length, old = c.updateAll(); c.reset();
+  await assert.rejects(old, /^Error: Signed out of sconnect\.$/);
+  let cut = false;
+  const late = client({ fleet: true, fetch: (url, init) => { if (!cut && String(url).endsWith('/v1/update')) { cut = true; late.reset(); } return fetch(url, init); } });
+  await assert.rejects(late.updateAll(), /^Error: Signed out of sconnect\.$/); assert.equal(cut, true);
+  // A sign-out at any moment after the list's last answer: 13 moments, each one microtask later than the one before.
+  for (let ticks = 0; ticks < 13; ticks++) {
+    let statuses = 0;
+    const timed = client({ fleet: true, fetch: async (url, init) => {
+      const res = await fetch(url, init);
+      if (!String(url).endsWith('/v1/status') || ++statuses !== 2) return res;
+      // The client reads the headers last: the sign-out comes that many microtasks after it.
+      const tick = left => queueMicrotask(() => (left ? tick(left - 1) : timed.reset()));
+      return { status: res.status, body: res.body, headers: { get: name => { tick(ticks); return res.headers.get(name); } } };
+    } });
+    await assert.rejects(timed.updateAll(), /^Error: Signed out of sconnect\.$/, `${ticks} microtasks`);
+  }
+  assert.equal(updates().length, before, 'no computer was asked after a sign-out');
+  assert.equal((await c.updateAll()).length, 2, 'the next sign-in has its own rounds');
+  await host.signOut(); await assert.rejects(c.updateAll(), /Sign in under Environments/);
   assert.deepEqual(fakes.errors, []);
 });

@@ -18,7 +18,8 @@ const bad = what => new Error(`Update info from GitHub is invalid (${what}).`);
 // Release code: C of A.B.C (ops/ship/version.mjs). 0 for anything else, such as a development build.
 export function code(version) { const m = TAG.exec(`v${version}`); return m && m.slice(1).every(n => Number(n) <= 2 ** 31 - 1) ? Number(m[3]) : 0; }
 export function assetName(platform, version) {
-  return platform === 'win32' ? `NutType-${version}-windows-x64-portable.exe` : platform === 'linux' ? `NutType-${version}-linux-x86_64.AppImage` : null;
+  return platform === 'win32' ? `NutType-${version}-windows-x64-portable.exe` : platform === 'linux' ? `NutType-${version}-linux-x86_64.AppImage`
+    : platform === 'relay' ? `NutType-${version}-relay-linux-x64.tar.gz` : null; // relay: a relay host's bundle (relay-update.mjs)
 }
 
 // Every hop is checked before it is requested: HTTPS, no credentials, default port, GitHub download hosts only.
@@ -130,7 +131,7 @@ export class Updater {
   constructor({ platform, target, version, fetcher = fetch, onChange = () => {}, onProgress = () => {} }) {
     this.platform = platform; this.target = target; this.version = version; this.fetcher = fetcher; this.onChange = onChange; this.onProgress = onProgress;
     this.enabled = !!target && !!assetName(platform, version) && code(version) > 0;
-    this.latest = null; this.checking = false; this.busy = false; this.error = ''; this.abort = null; this.staged = null;
+    this.latest = null; this.checking = false; this.asking = null; this.busy = false; this.error = ''; this.abort = null; this.staged = null;
   }
   state() { return { enabled: this.enabled, version: this.version, latest: this.latest && { version: this.latest.version, size: this.latest.size }, checking: this.checking, busy: this.busy, ready: !!this.staged, error: this.error }; }
   start() {
@@ -141,7 +142,11 @@ export class Updater {
   }
   async check() {
     if (!this.enabled) throw new Error('Updates are off in this build.');
-    if (this.checking || this.busy || this.staged) return this.state();
+    if (this.busy || this.staged) return this.state();
+    // One check at a time: a caller that arrives during it gets its answer or its failure, never an older offer.
+    return this.asking ??= this.#ask().finally(() => { this.asking = null; });
+  }
+  async #ask() {
     this.checking = true; this.onChange();
     try {
       const latest = await fetchLatest(this.fetcher, this.platform);

@@ -119,6 +119,20 @@ test('Updater downloads only a newer release, keeps it until restart, and confir
   await assert.rejects(same.u.confirm(), /No downloaded update/);
 });
 
+// Update all downloads only after its check: a caller that arrives during a check gets that check's answer or its
+// failure, never at once the offer of an earlier one.
+test('Updater: checks that overlap share one request, with its answer or its failure', async t => {
+  let answer = Promise.withResolvers();
+  const { u } = updater(t, { [LATEST]: () => answer.promise });
+  const first = u.check(), second = u.check(); answer.resolve(json(release()));
+  assert.equal((await second).latest.version, '0.1.60'); assert.equal((await first).latest.version, '0.1.60');
+  answer = Promise.withResolvers(); const failing = [u.check(), u.check()]; answer.reject(new Error('offline'));
+  for (const check of failing) await assert.rejects(check, /offline/);
+  assert.deepEqual(u.fetcher.calls, [LATEST, LATEST]);
+  answer = Promise.withResolvers(); answer.resolve(json(release('v0.1.61')));
+  assert.equal((await u.check()).latest.version, '0.1.61', 'the next check asks again');
+});
+
 test('confirm drops a withdrawn or replaced download and keeps it when GitHub is unreachable', async t => {
   const r = parseRelease(release(), 'linux');
   let latest = () => json(release());
@@ -184,5 +198,100 @@ test('main: Restart to update blocks new work before it waits for GitHub', () =>
   assert.ok(at('service.claim()') < at('updateQuitting=true;') && at('updateQuitting=true;') < at('await updater.confirm()'));
   assert.match(body, /catch\(error\)\{updateQuitting=false;service\.release\(\);throw error;\}/);
   // Work with no status phase is refused at the IPC door while the restart runs (round-4 review).
-  assert.match(main, /if\(updateQuitting&&\(AI_WORK\.has\(action\)\|\|action==='meeting-create'\|\|action==='model-download'\)\)throw/);
+  // Update all too: a round that started while GitHub confirms would be cut off by the quit (the other order: update-restart refuses while a round runs).
+  assert.match(main, /if\(updateQuitting&&\(AI_WORK\.has\(action\)\|\|action==='meeting-create'\|\|action==='model-download'\|\|action==='update-all'\)\)throw/);
+});
+
+// Update all in main.mjs, which needs Electron, so the source is checked. The computers' round starts before anything is
+// awaited (it belongs to the sign-in at the press) and runs on its own client (no dictation waits behind it). This app
+// downloads only after a check that succeeded. Restart is refused while the round runs. Sign-out ends that client's work.
+test('main: Update all starts its round before any wait, on its own client; downloads after a good check; holds Restart', () => {
+  const main = fs.readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
+  const lists = main.slice(main.indexOf("case 'update-computers':"), main.indexOf("case 'update-all':")), body = main.slice(main.indexOf("case 'update-all':"), main.indexOf("case 'bar':"));
+  const at = text => { const i = body.indexOf(text); assert.ok(i >= 0, text); return i; };
+  assert.ok(at('fleetClient.updateAll()') < body.search(/\bawait\b/) && at('fleetClient.updateAll()') < at('updater.check()'));
+  assert.match(lists, /fleetClient\.survey\(\)/); assert.doesNotMatch(lists + body, /sconnectClient|cleanupClient/);
+  at('updater.check().then(()=>{if(updater.latest&&!updater.busy&&!updater.staged)return updater.download();}).catch(()=>{});');
+  assert.ok(at('fleetAsking++;') < at('await round') && at('await round') < at('finally{fleetAsking--;'));
+  assert.match(main.slice(main.indexOf("case 'update-restart':"), main.indexOf('service.claim()')), /if\(fleetAsking\)throw new Error\(/);
+  assert.match(main, /onSignOut:\(\)=>\{[^}]*fleetClient\?\.reset\(\);\}/); assert.match(main, /fleetClient=createClient\(\{\.\.\.base,fleet:true\}\)/);
+});
+
+// The Updates section's own code from the renderer, run with stand-ins for the page.
+test('Settings, Updates: other computers show their version; Update all stands in for Download update; the list is asked again until the new version has run a minute; old answers and a signed-out account do not stay', async () => {
+  const source = fs.readFileSync(new URL('../src/renderer/app.mjs', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('// Update all: the account'), source.indexOf('function settings(){'));
+  assert.ok(code.includes('function updateView(){') && code.length < 5000, 'the slice is the Updates code');
+  const box = { innerHTML: '' }, timers = [], state = { sconnect: { signedIn: true }, update: { enabled: true, version: '0.1.60', latest: { version: '0.1.61', size: 1048576 }, checking: false, busy: false, ready: false, error: '' } };
+  let list = [], open = true, gate = null;
+  const page = new Function('api', '$', 'state', 'html', 'button', 'row', 'megabytes', 'setTimeout', 'clearTimeout',
+    `${code}; return { loadFleet, updateView, fleetAnswers, busy(value) { fleetBusy = value; }, asked(answers, ms = 60000) { fleetAsked = answers; fleetUntil = Date.now() + ms; } };`)(
+    { call: async action => { assert.equal(action, 'update-computers'); const now = list; await gate; if (!now) throw new Error('offline'); return now; } }, id => (open && id === 'update-body' ? box : null), state,
+    value => String(value ?? '').replace(/</g, '&lt;'), (label, action, _id, extra = '') => `[${label}:${action}:${extra}]`, (title, text, control) => `{${title}|${text}|${control}}\n`, () => '1 MB', fn => timers.push(fn), () => {});
+  const shown = async fresh => { timers.length = 0; await page.loadFleet(fresh); return box.innerHTML; };
+  page.updateView();
+  assert.match(box.innerHTML, /\[Download update:update-download:class="primary"\]\[Check for updates:update-check:\]/); assert.doesNotMatch(box.innerHTML, /Update all/);
+  // No computer there updates itself: the buttons stay as they were.
+  const a = { id: 'a', label: 'Host <A>', state: 'ok', why: '', version: '0.1.60', canUpdate: true, update: null };
+  list = [{ id: 'b', label: 'Desk', state: 'ok', why: '', version: '0.1.60', canUpdate: false, update: null }, { id: 'c', label: 'Old', state: 'ok', why: '', version: '', canUpdate: false, update: null }, { id: 'd', label: 'Off', state: 'offline', why: 'NutType is not running on Off.' }];
+  let html = await shown();
+  assert.match(html, /\[Download update:/); assert.doesNotMatch(html, /Update all/);
+  assert.match(html, /\{Desk\|<span aria-live="polite">NutType 0\.1\.60\. It updates on that computer\.<\/span>\|\}/);
+  assert.match(html, /\{Old\|.*>An older NutType\. It updates on that computer\.</); assert.match(html, /\{Off\|.*>NutType is not running on Off\.</);
+  // One that does: Update all takes the place of Download update. Names and reasons from other computers are escaped.
+  list = [a, ...list]; html = await shown();
+  assert.match(html, /\[Update all:update-all:class="primary"\]\[Check for updates:update-check:\]/); assert.doesNotMatch(html, /Download update/);
+  assert.match(html, /\{Host &lt;A>\|.*>NutType 0\.1\.60\.</); assert.equal(timers.length, 0, 'nobody is waited for');
+  // After Update all: asked again while that computer is not on its new version, also while it restarts.
+  const updating = (extra = {}) => page.asked([{ id: 'a', state: 'updating', to: '0.1.61', ...extra }]);
+  updating();
+  assert.match(await shown(), /\{Host &lt;A>\|.*>Updating to NutType 0\.1\.61…</); assert.equal(timers.length, 1);
+  list[0] = { ...a, update: { to: '0.1.61', error: '' } }; assert.match(await shown(), />Updating to NutType 0\.1\.61…</); assert.equal(timers.length, 1);
+  list[0] = { id: 'a', label: 'Host <A>', state: 'offline', why: 'NutType is not running on Host A.' };
+  assert.match(await shown(), />Updating to NutType 0\.1\.61…</); assert.equal(timers.length, 1);
+  const kept = list; list = null; assert.match(await shown(), />Updating to NutType 0\.1\.61…</, 'a failed question keeps the list'); assert.equal(timers.length, 1); list = kept;
+  // The new version runs: it shows, and the questions go on for a minute, because a version that stops early is taken back.
+  list[0] = { ...a, version: '0.1.61' }; assert.match(await shown(), /\{Host &lt;A>\|.*>NutType 0\.1\.61\.</); assert.equal(timers.length, 1, 'asked on after the new version first shows');
+  list[0] = { ...a, update: { to: '0.1.61', error: 'NutType 0.1.61 stopped right after the update.' } };
+  assert.match(await shown(), /<span class="error">NutType 0\.1\.61 stopped right after the update\.<\/span>/); assert.equal(timers.length, 0, 'taken back: the reason shows, and the questions end');
+  list[0] = { ...a, version: '0.1.61' }; updating({ seen: Date.now() - 61_000 }); assert.match(await shown(), />NutType 0\.1\.61\.</); assert.equal(timers.length, 0, 'a minute on the new version: no more questions');
+  // It failed there: the computer's reason shows, and the questions end.
+  updating(); list[0] = { ...a, update: { to: '0.1.61', error: 'Update to NutType 0.1.61 failed: <bad>' } };
+  assert.match(await shown(), /<span class="error">Update to NutType 0\.1\.61 failed: &lt;bad><\/span>/); assert.equal(timers.length, 0);
+  // The wait ends after its time, with what the computer says then.
+  list[0] = a; updating(); page.asked([{ id: 'a', state: 'updating', to: '0.1.61' }], -1);
+  assert.match(await shown(), /\{Host &lt;A>\|.*>NutType 0\.1\.60\.</); assert.equal(timers.length, 0);
+  // A refusal and "the latest release" are answers to one press: they end when the user asks anew (Settings opens, Check
+  // for updates), so the row says what the computer says now. A wait goes on.
+  page.asked([{ id: 'a', error: 'NutType on Host A refused: <no>' }]); assert.match(await shown(), /<span class="error">NutType on Host A refused: &lt;no><\/span>/);
+  assert.match(await shown(true), /\{Host &lt;A>\|.*>NutType 0\.1\.60\.</);
+  page.asked([{ id: 'a', state: 'current', to: '' }]); assert.match(await shown(), />NutType 0\.1\.60, the latest release\.</);
+  assert.match(await shown(true), /\{Host &lt;A>\|.*>NutType 0\.1\.60\.</);
+  updating(); assert.match(await shown(true), />Updating to NutType 0\.1\.61…</); assert.equal(timers.length, 1); page.asked([]);
+  // A second press of Update all keeps a running wait. A host in its first minute on the new version answers "the latest
+  // release": the questions go on, so a step back still shows. A host that restarts is not asked: still waited for.
+  list[0] = { ...a, version: '0.1.61' }; updating(); await shown(); page.fleetAnswers([{ id: 'a', state: 'current', to: '' }]);
+  assert.match(await shown(), /\{Host &lt;A>\|.*>NutType 0\.1\.61\.</); assert.equal(timers.length, 1, 'still in its first minute');
+  list[0] = { id: 'a', label: 'Host <A>', state: 'offline', why: 'NutType is not running on Host A.' }; updating(); await shown(); page.fleetAnswers([]);
+  assert.match(await shown(), />Updating to NutType 0\.1\.61…</); assert.equal(timers.length, 1);
+  // A new update or a refusal from that computer takes the place of the wait. A wait that has ended is not kept.
+  page.fleetAnswers([{ id: 'a', state: 'updating', to: '0.1.62' }]); assert.match(await shown(), />Updating to NutType 0\.1\.62…</);
+  page.fleetAnswers([{ id: 'a', error: 'NutType on Host A refused: busy' }]); assert.match(await shown(), /<span class="error">NutType on Host A refused: busy<\/span>/); assert.equal(timers.length, 0);
+  list[0] = { ...a, version: '0.1.61' }; updating({ seen: Date.now() - 61_000 }); await shown(); page.fleetAnswers([{ id: 'a', state: 'current', to: '' }]);
+  assert.match(await shown(), />NutType 0\.1\.61, the latest release\.</); assert.equal(timers.length, 0); page.asked([]);
+  // A list that comes back behind a newer question is dropped, and starts no second wait.
+  const slow = Promise.withResolvers(); gate = slow.promise; list = [{ ...a, label: 'Stale' }]; const first = page.loadFleet();
+  gate = null; list = kept; list[0] = a; updating(); assert.match(await shown(), /\{Host &lt;A>\|/); slow.resolve(); await first;
+  assert.doesNotMatch(box.innerHTML, /Stale/); assert.equal(timers.length, 1);
+  // Downloaded: Restart leads, Update all stays for the other computers. While Update all still asks them, neither can be pressed.
+  page.asked([]); state.update.ready = true; page.updateView();
+  assert.match(box.innerHTML, /\[Restart to update:update-restart:class="primary"\]\[Update all:update-all:\]/);
+  page.busy(true); page.updateView(); assert.match(box.innerHTML, /\[Restart to update:update-restart:disabled\]\[Update all:update-all:disabled\]/); page.busy(false);
+  // A build without its own updates still updates the other computers.
+  Object.assign(state.update, { enabled: false, ready: false, latest: null }); page.updateView();
+  assert.match(box.innerHTML, /<div class="toolbar">\[Update all:update-all:class="primary"\]<\/div>/);
+  // Signed out, on whatever page: the list and the answers of that account go. The next sign-in starts with none, also when its list fails.
+  page.asked([{ id: 'a', error: 'old refusal' }]); open = false; state.sconnect.signedIn = false; await page.loadFleet();
+  open = true; state.sconnect.signedIn = true; list = null; html = await shown();
+  assert.doesNotMatch(html, /Host|Desk|Update all|old refusal/); assert.match(html, /^\{NutType 0\.1\.60\|[^\n]*\}\n$/);
 });

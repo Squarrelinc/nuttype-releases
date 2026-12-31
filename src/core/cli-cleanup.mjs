@@ -52,6 +52,11 @@ export function claudeEnv(env, platform = process.platform) {
     DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_MAX_RETRIES: '1' };
 }
 
+// Windows npm install: NutType's own Node has no console, and the launcher starts the Codex program without asking for a
+// hidden one, so Windows opened a terminal window on every run. This runs first and hides every program the launcher spawns.
+// shortcut: covers spawn() only, which the launcher uses (seen on 0.180.0); upgrade if a later launcher starts its program another way.
+const HIDE = "const cp=require('node:child_process'),spawn=cp.spawn;cp.spawn=(file,a,b)=>Array.isArray(a)?spawn(file,a,{...b,windowsHide:true}):spawn(file,{...a,windowsHide:true});require('node:module').syncBuiltinESMExports();import(require('node:url').pathToFileURL(process.argv[1]).href);";
+
 // The Codex launcher on PATH: a native binary, or the npm package's codex.js run by NutType's own Node (no shell).
 export function findCodex({ env = process.env, platform = process.platform, exists = fs.existsSync, read = file => fs.readFileSync(file, 'utf8'), realpath = fs.realpathSync, execPath = process.execPath } = {}) {
   const P = pathFor(platform);
@@ -65,7 +70,7 @@ export function findCodex({ env = process.env, platform = process.platform, exis
       if (ext !== '.cmd') continue;
       const target = /"%dp0%\\([^"%]+\\codex\.js)"/i.exec(read(file))?.[1];
       const js = target && P.join(dir, target);
-      if (js && exists(js)) return { command: execPath, args: [js], node: true };
+      if (js && exists(js)) return { command: execPath, args: ['-e', HIDE, js], node: true };
       continue;
     }
     const real = realpath(file);

@@ -47,8 +47,8 @@ const tailscaleRun=(()=>{
 const NO_TAILSCALE='Install Tailscale and sign in to share.';
 // Test only (QA emulator): QR pairing on the loopback relay at this URL, with the QA app's scheme.
 const testPairUrl=testMode?process.env.NUTTYPE_TEST_PAIR_URL:undefined;
-let pairing,sconnect,sconnectClient,cleanupClient;
-let updater,updateTarget,updateQuitting=false,aiWork=0;
+let pairing,sconnect,sconnectClient,cleanupClient,fleetClient;
+let updater,updateTarget,updateQuitting=false,aiWork=0,fleetAsking=0;
 // Meeting language-model and speaker work: no status phase, so the update's busy check counts it here.
 const AI_WORK=new Set(['meetings-chat','meeting-skill','meeting-diarize','meeting-summary','meeting-chat']);
 // Build-time sconnect values (src/sconnect/defaults.json, written by CI); none: this build has no sign-in.
@@ -633,6 +633,8 @@ async function invoke(action,input={}){
     case 'update-download':if(!updater)throw new Error('NutType is still starting.');await updater.download();return true;
     case 'update-restart':{
       if(!updater)throw new Error('NutType is still starting.');
+      // An Update all round still asks computers: a quit now would leave the rest unasked.
+      if(fleetAsking)throw new Error('Update all is still asking your other computers. Restart when it is done.');
       // From the busy check to quit nothing new starts, also while GitHub confirms the release: setStatus and meeting
       // AI work refuse while updateQuitting, and the relay's one speech slot stays taken, so no dictation or phone
       // transcription can finish only to be cut off by the quit. A failed confirm hands both back.
@@ -646,6 +648,19 @@ async function invoke(action,input={}){
       try{await new Promise((resolve,reject)=>{const child=spawn(next.command,next.args,next.options);child.once('spawn',()=>{child.unref();resolve();});child.once('error',reject);});}
       catch(error){updateQuitting=false;service.release();throw new Error(`The update helper could not start (${error.message}).`);}
       app.isQuitting=true;app.quit();return true;}
+    // Update all (Settings): the account's other computers with the version each one reports. Not signed in: none.
+    // Its own client (fleet): a dictation never waits behind these requests.
+    case 'update-computers':{if(!fleetClient?.status().signedIn)return [];try{return await fleetClient.survey();}finally{broadcast();}}
+    case 'update-all':{
+      // Other computers first, before anything is awaited: the round belongs to the sign-in at this press (the client
+      // ends it at a sign-out). Each one that can update itself is asked; it updates after its answer.
+      const round=fleetClient?.status().signedIn?fleetClient.updateAll():Promise.resolve([]);
+      // This app, beside that round: a download starts only after a check that succeeded just now, never from an older
+      // offer. The restart stays the user's click (update-restart), refused while the round runs.
+      if(updater?.enabled)updater.check().then(()=>{if(updater.latest&&!updater.busy&&!updater.staged)return updater.download();}).catch(()=>{});
+      fleetAsking++;
+      try{return {asked:await round,note:''};}catch(error){return {asked:[],note:error.message};}finally{fleetAsking--;broadcast();}
+    }
     case 'bar':{
       const acts={size:()=>{if(!barSize(input.mode,'bottom'))throw new Error('Invalid request.');barMode=input.mode;applyBar();},drag:()=>dragBar(input),drop:dropBar,dismiss:()=>{if(status.phase==='idle'){raised=false;setStatus('idle',status.message);}},toggle:()=>shortcut('toggle',true),press:()=>{if(status.phase!=='idle')return; // a dock hold only starts a new recording, never latches one in progress hands-free
 const before=sequence;shortcut('dictate',true);dockHold=sequence!==before?sequence:undefined;},release:releaseDock};
@@ -895,14 +910,14 @@ else{
     const heldFetch=async(url,{signal})=>url===SOURCE_URL?new Response(fs.readFileSync(path.join(dataRoot(),'test-model-list.json'))):new Response(new ReadableStream({start(controller){controller.enqueue(new Uint8Array(1024));signal?.addEventListener('abort',()=>controller.error(new Error('aborted')));}}),{status:200});
     consent=new CloudConsent({file:path.join(dataRoot(),'cloud-cleanup.json'),cli,claude:claudeCli,onChange:broadcast});
     // One relay service (one busy slot) for every listener the host opens.
-    service=relayService({store,speech,onChange:broadcast});shareConsent=new ShareConsent(path.join(dataRoot(),'share.json'));
+    service=relayService({store,speech,onChange:broadcast,version:app.getVersion()});shareConsent=new ShareConsent(path.join(dataRoot(),'share.json'));
     relayHost=new RelayHost({run:tailscaleRun??(()=>Promise.reject(new Error(NO_TAILSCALE))),consent:shareConsent,service,settings:()=>store.state.settings,onChange:broadcast,pairOnLocal:!!testPairUrl,startServer:options=>startRelay({store,speech,service,onChange:broadcast,...options})});
     {const appServer=createRelayServer({store,speech,service,onChange:broadcast,agentToken:()=>sconnect?.bearer()});
     const dir=path.join(dataRoot(),'sconnect'),defaults=sconnectTest??sconnectDefaults();
-    sconnect=createHost({dir,defaults,appServer,openExternal:url=>shell.openExternal(url),onChange:broadcast,onSignOut:()=>{sconnectClient?.reset();cleanupClient?.reset();},log:line=>console.log(line)});
+    sconnect=createHost({dir,defaults,appServer,openExternal:url=>shell.openExternal(url),onChange:broadcast,onSignOut:()=>{sconnectClient?.reset();cleanupClient?.reset();fleetClient?.reset();},log:line=>console.log(line)});
     // The desktop client shares the host's sign-in: same Clerk client and token file, read through the host's queue.
     const {available,configured}=sconnect.status();
-    if(available&&configured){try{sconnectClient=createClient({dir:sconnect.stateDir,relay:defaults.relay,clerkBinding:{fapi:defaults.fapi,clientId:defaults.client},clerkToken:signal=>sconnect.clerkToken(signal),safe:safeStorage,onChange:broadcast});cleanupClient=createClient({dir:sconnect.stateDir,relay:defaults.relay,clerkBinding:{fapi:defaults.fapi,clientId:defaults.client},clerkToken:signal=>sconnect.clerkToken(signal),safe:safeStorage,onChange:broadcast,cleanup:true});}catch(error){console.log(`sconnect client: ${error.message}`);}}}
+    if(available&&configured){try{const base={dir:sconnect.stateDir,relay:defaults.relay,clerkBinding:{fapi:defaults.fapi,clientId:defaults.client},clerkToken:signal=>sconnect.clerkToken(signal),safe:safeStorage,onChange:broadcast};sconnectClient=createClient(base);cleanupClient=createClient({...base,cleanup:true});fleetClient=createClient({...base,fleet:true});}catch(error){console.log(`sconnect client: ${error.message}`);}}}
     pairing=relayHost.pairing=new Pairing({addDevice:name=>pairDevice(store,name),deviceExists:token=>store.state.devices.some(device=>device.hash===tokenHash(token)),live:listener=>relayHost.live(listener),admitting:()=>relayHost.live(relayHost.server),grant:()=>testPairUrl?'test':relayHost.grantId,generation:()=>relayHost.generation});
     // Read-only check: an entry Windows disabled, at an older path or without --hidden is reported, never rewritten.
     // Electron reports no arguments for Windows entries, so the Run value itself is read for --hidden.
@@ -923,8 +938,8 @@ else{
     ipcMain.handle('nuttype:invoke',async(event,action,input)=>{
       const valid=[pathToFileURL(renderer).href,pathToFileURL(overlayFile).href];
       if(!valid.includes(event.senderFrame?.url)||event.senderFrame!==event.sender.mainFrame)throw new Error('Untrusted caller.');
-      // Once an update is restarting, no new meeting or model work starts; until then the update waits for it.
-      if(updateQuitting&&(AI_WORK.has(action)||action==='meeting-create'||action==='model-download'))throw new Error('NutType is restarting to update.');
+      // Once an update is restarting, no new meeting or model work and no Update all round starts; until then the update waits for it.
+      if(updateQuitting&&(AI_WORK.has(action)||action==='meeting-create'||action==='model-download'||action==='update-all'))throw new Error('NutType is restarting to update.');
       if(!AI_WORK.has(action))return invoke(action,input);
       aiWork++;try{return await invoke(action,input);}finally{aiWork--;}
     });

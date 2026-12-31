@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -247,11 +248,27 @@ test('childEnv keeps only the allowlist, case-insensitively on Windows', () => {
   assert.deepEqual(childEnv({ path: 'x', PATH: 'p' }, 'linux'), { PATH: 'p', CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED: '1' });
 });
 
+// The code that runs in front of the Windows npm launcher. A launcher that imports spawn the way codex.js does gets
+// windowsHide on what it starts (no terminal window), and its own arguments, dashes too, arrive unchanged.
+test('findCodex: the Windows npm launcher starts its program hidden', t => {
+  const dir = temp(t), launcher = path.join(dir, 'codex.js');
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+  fs.writeFileSync(launcher, "import { spawn } from 'node:child_process';\nspawn('codex-program', process.argv.slice(2), { stdio: 'inherit' });\nspawn('second', { stdio: 'ignore' });\n");
+  const files = new Set(['C:\\npm\\codex.cmd', 'C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js']);
+  const hide = findCodex({ env: { Path: 'C:\\npm' }, platform: 'win32', exists: f => files.has(f), read: () => '"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js"', execPath: 'E' }).args[1];
+  const spy = "require('node:child_process').spawn=(...all)=>{console.log(JSON.stringify(all));};";
+  const run = spawnSync(process.execPath, ['-e', spy + hide, launcher, 'exec', '-c', 'a="b"', '-'], { encoding: 'utf8' });
+  assert.deepEqual(run.stdout.trim().split('\n').map(line => JSON.parse(line)), [
+    ['codex-program', ['exec', '-c', 'a="b"', '-'], { stdio: 'inherit', windowsHide: true }],
+    ['second', { stdio: 'ignore', windowsHide: true }],
+  ], run.stderr);
+});
+
 test('findCodex: native exe, npm cmd shim, POSIX npm link, nothing else', () => {
   const shim = '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n';
   const files = new Set(['C:\\npm\\codex.cmd', 'C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js']);
   const win = findCodex({ env: { Path: 'C:\\npm', PATHEXT: '.COM;.EXE;.CMD' }, platform: 'win32', exists: f => files.has(f), read: () => shim, execPath: 'E' });
-  assert.deepEqual(win, { command: 'E', args: ['C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js'], node: true });
+  assert.deepEqual([win.command, win.args[0], win.args[2], win.args.length, win.node], ['E', '-e', 'C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js', 3, true]);
   assert.deepEqual(findCodex({ env: { PATH: 'C:\\bin' }, platform: 'win32', exists: f => f === 'C:\\bin\\codex.exe', execPath: 'E' }), { command: 'C:\\bin\\codex.exe', args: [], node: false });
   assert.equal(findCodex({ env: { PATH: 'C:\\bin', PATHEXT: '.BAT' }, platform: 'win32', exists: () => true, read: () => '', execPath: 'E' }), null);
   assert.deepEqual(findCodex({ env: { PATH: '/usr/bin' }, platform: 'linux', exists: f => f === '/usr/bin/codex', realpath: () => '/usr/lib/node_modules/@openai/codex/bin/codex.js', execPath: 'E' }), { command: 'E', args: ['/usr/lib/node_modules/@openai/codex/bin/codex.js'], node: true });
